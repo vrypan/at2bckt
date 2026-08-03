@@ -95,7 +95,13 @@ pub fn build(
     front.attached = names;
 
     let at_uri = view.uri.clone();
-    let contents = with_extra(&front.render(), &at_uri, &post_ref.rkey) + "\n" + &body;
+    let front_matter = with_extra(
+        &front.render(),
+        &at_uri,
+        &post_ref.authority,
+        &post_ref.rkey,
+    );
+    let contents = format!("{front_matter}\n{body}");
 
     Ok(Note {
         dir,
@@ -336,8 +342,9 @@ fn slug_from_text(text: &str) -> String {
 /// itself, so templates read them as `post.atproto_rkey`. There is no `extra`
 /// object to reach through: `post.extra.atproto_rkey` is an undefined-value
 /// error, not a blank.
-fn with_extra(rendered: &str, at_uri: &str, rkey: &str) -> String {
+fn with_extra(rendered: &str, at_uri: &str, did: &str, rkey: &str) -> String {
     let mut lines = String::new();
+    lines.push_str(&format!("atproto_did: \"{}\"\n", yaml_escape(did)));
     lines.push_str(&format!("atproto_rkey: \"{}\"\n", yaml_escape(rkey)));
     lines.push_str(&format!("atproto_uri: \"{}\"\n", yaml_escape(at_uri)));
 
@@ -440,7 +447,12 @@ mod tests {
     #[test]
     fn with_extra_inserts_before_closing_delimiter() {
         let front = FrontMatter::new("s", "2024-01-01T00:00:00Z").render();
-        let out = with_extra(&front, "at://did:plc:abc/app.bsky.feed.post/3k2", "3k2");
+        let out = with_extra(
+            &front,
+            "at://did:plc:abc/app.bsky.feed.post/3k2",
+            "did:plc:abc",
+            "3k2",
+        );
         assert!(
             out.contains("atproto_uri: \"at://did:plc:abc/app.bsky.feed.post/3k2\"\n---\n"),
             "{out}"
@@ -454,6 +466,7 @@ mod tests {
         let out = with_extra(
             &front,
             "at://did:plc:abc/app.bsky.feed.post/3k2",
+            "did:plc:abc",
             "3k2abcxyz",
         );
         assert!(out.contains("atproto_rkey: \"3k2abcxyz\"\n"), "{out}");
@@ -465,11 +478,13 @@ mod tests {
         let out = with_extra(
             &front,
             "at://did:plc:abc/app.bsky.feed.post/3k2",
+            "did:plc:abc",
             "3k2abcxyz",
         );
         let body = out.trim_start_matches("---\n").trim_end_matches("---\n");
 
         let parsed: serde_json::Value = serde_yaml::from_str(body).expect("front matter is YAML");
+        assert_eq!(parsed["atproto_did"], "did:plc:abc");
         assert_eq!(parsed["atproto_rkey"], "3k2abcxyz");
         assert_eq!(
             parsed["atproto_uri"],

@@ -65,8 +65,9 @@ type: note
 language: en
 attached:
   - "img-1.webp"
+atproto_did: "did:plc:z72i7hdynmk6r22z27h6tvur"
 atproto_rkey: "3mqafridzgk2e"
-atproto_uri: "at://did:plc:z72i7.../app.bsky.feed.post/3mqafridzgk2e"
+atproto_uri: "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.post/3mqafridzgk2e"
 ---
 
 v1.127 is live! We're rolling out improvements to search over the coming weeks.
@@ -84,6 +85,7 @@ v1.127 is live! We're rolling out improvements to search over the coming weeks.
 | external link card | thumbnail as `link-thumb-N.<ext>`, plus title and description |
 | video embeds | poster frame as `video-thumb-N.<ext>` |
 | — | `type`, from `--type` (default `note`) |
+| author DID | `atproto_did` |
 | record key | `atproto_rkey` |
 | — | `atproto_uri`, recording where the note came from |
 
@@ -98,22 +100,32 @@ back to its default post template.
 ### Reading the atproto fields in a template
 
 bckt collects unknown front matter keys into each post's `extra` map and
-flattens that map onto the post itself, so these read as `post.atproto_rkey`.
-There is no `extra` object to reach through — `post.extra.atproto_rkey` fails
+flattens that map onto the post itself, so these read as `post.atproto_did`.
+There is no `extra` object to reach through — `post.extra.atproto_did` fails
 the build with an undefined-value error rather than rendering as blank.
+
+`atproto_did` and `atproto_rkey` are together everything a link back to the
+original post needs, with nothing to configure:
 
 ```jinja
 {% if post.atproto_rkey %}
-  <a href="https://bsky.app/profile/{{ config.bsky_handle }}/post/{{ post.atproto_rkey }}">
+  <a href="https://bsky.app/profile/{{ post.atproto_did }}/post/{{ post.atproto_rkey }}">
     Discuss on Bluesky
   </a>
 {% endif %}
 ```
 
-The record key is stored on its own, rather than left to be sliced off the end
-of `atproto_uri`, so it can be used directly the way bckt's own
-`atproto_tid(date, slug)` function is — except here the key is the real one the
-post already has upstream, not a derived one.
+The DID is always a DID, even when the URL you imported used a handle — handles
+are resolved before the note is written. That matters for permalinks: a handle
+can be reassigned, a DID cannot, so a link built from `atproto_did` keeps
+working after the author renames themselves.
+
+The three fields overlap on purpose. `atproto_uri` is the canonical identifier
+as the API reports it; `atproto_did` and `atproto_rkey` are its two halves, kept
+separately so templates can use them without string-slicing. The record key in
+particular can be used the way bckt's own `atproto_tid(date, slug)` function is
+— except here it is the real key the post already has upstream, not a derived
+one.
 
 The slug is derived from the post's leading words, falling back to the record
 key for posts with no text (an image on its own). Override it with `--slug`.
@@ -167,8 +179,9 @@ crates instead of 170. Slug derivation, front matter, date parsing, and the
 post directory layout all come from bckt itself and cannot drift from it.
 
 One gap: bckt's `FrontMatter` has no escape hatch for custom keys, so
-`atproto_rkey` and `atproto_uri` are spliced in before the closing delimiter.
-An `extra` field on `FrontMatter` would remove the need for that.
+`atproto_did`, `atproto_rkey`, and `atproto_uri` are spliced in before the
+closing delimiter. An `extra` field on `FrontMatter` would remove the need for
+that.
 
 ## License
 
