@@ -1,0 +1,147 @@
+# at2bckt
+
+Import an [atproto](https://atproto.com) post into a [bckt](https://github.com/vrypan/bckt)
+blog as a note.
+
+```bash
+cd myblog
+at2bckt https://bsky.app/profile/alice.bsky.social/post/3k2abcxyz
+```
+
+```
+Imported at://did:plc:.../app.bsky.feed.post/3k2abcxyz by @alice.bsky.social
+Created myblog/posts/2026/260728-an-idea-you-havent-written-down/an-idea-you-havent-written-down.md
+  img-1.webp (127646 bytes)
+```
+
+The post is written as a bckt note, its images are downloaded next to it, and
+`bckt render` picks it up like any other post.
+
+## Install
+
+```bash
+cargo install --path .
+```
+
+## Usage
+
+```
+at2bckt <URL> [OPTIONS]
+
+Arguments:
+  <URL>  Post to import: a bsky.app URL or an at:// URI
+
+Options:
+      --slug <SLUG>          Slug for the new post (defaults to the post's leading words)
+      --tags <TAGS>          Comma-separated tags to add on top of the post's hashtags
+      --posts-dir <DIR>      Destination posts directory (defaults to <project>/posts)
+      --dry-run              Show what would be written without downloading or writing
+      --force                Overwrite the destination directory if it already exists
+      --appview <URL>        Alternative AppView host
+```
+
+Both URL forms work, and any front end host is accepted:
+
+```
+https://bsky.app/profile/alice.bsky.social/post/3k2abcxyz
+https://deer.social/profile/did:plc:abc123/post/3k2abcxyz
+at://did:plc:abc123/app.bsky.feed.post/3k2abcxyz
+```
+
+Run it from anywhere inside a bckt project; the project root is found by walking
+up to `bckt.yaml`, exactly as `bckt-new` does.
+
+## What you get
+
+A post directory at `posts/<YYYY>/<YYMMDD>-<slug>/`, containing the note and its
+images:
+
+```yaml
+---
+slug: v1-127-is-live-we-re-rolling-out-improvements-to
+date: "2026-07-09T19:50:16.599Z"
+type: note
+language: en
+attached:
+  - "img-1.webp"
+atproto_uri: "at://did:plc:z72i7.../app.bsky.feed.post/3mqafridzgk2e"
+---
+
+v1.127 is live! We're rolling out improvements to search over the coming weeks.
+
+![A rendering of the new "Filters" button…](img-1.webp)
+```
+
+| Post field | Becomes |
+|---|---|
+| `record.text` + facets | Markdown body, links and mentions resolved |
+| `record.createdAt` | `date`, and the post directory's date |
+| `record.langs[0]` | `language` |
+| `#hashtag` facets | `tags` (plus anything from `--tags`) |
+| image embeds | `img-N.<ext>`, listed in `attached`, referenced with their alt text |
+| external link card | thumbnail as `link-thumb-N.<ext>`, plus title and description |
+| video embeds | poster frame as `video-thumb-N.<ext>` |
+| — | `type: note`, always |
+| — | `atproto_uri`, recording where the note came from |
+
+Notes have no title, matching how bckt's `micro` and `microx` themes present
+them.
+
+The slug is derived from the post's leading words, falling back to the record
+key for posts with no text (an image on its own). Override it with `--slug`.
+
+## Scope
+
+**One post.** Parents, replies, and quoted posts are not followed — importing
+the URL you give it imports exactly that post. A thread comes in as separate
+notes if you run the tool on each of its posts.
+
+**Read-only and unauthenticated.** Posts are read from the public AppView
+(`public.api.bsky.app`), so no credentials are stored or needed. Posts from
+accounts that have disabled logged-out visibility cannot be fetched; use
+`--appview` to point at a host that can serve them.
+
+**Video is not downloaded.** Only the poster frame is, since the video itself is
+served as HLS segments. The note links back to the original post.
+
+## Text handling
+
+Bluesky post text is plain text with separate richtext *facets*; bckt renders
+Markdown. Converting between them is not a no-op:
+
+- **Facets are byte ranges.** Links and mentions are restored from facet offsets
+  rather than guessed from the text, so a link displayed as `example.com/a-…`
+  still points at the full URL. Facets that are out of range or that split a
+  UTF-8 character are ignored rather than trusted.
+- **Newlines are preserved.** bckt renders with `hardbreaks = false`, so single
+  newlines would otherwise collapse into spaces. They become explicit hard
+  breaks; blank lines stay paragraph breaks.
+- **The text is escaped.** bckt renders with `unsafe = true` and is designed for
+  content you trust. A post you import is written by someone else, so Markdown
+  and HTML metacharacters are escaped — a post containing `<script>` or `*text*`
+  lands on your site as literal characters, not as markup.
+
+When a post has a link card and its text ends with a link to the same URL —
+the usual shape of a link post — the duplicate in the text is dropped and the
+card is kept.
+
+## Building on bckt
+
+at2bckt writes posts through bckt's own `post` module rather than
+reimplementing the format:
+
+```toml
+bckt = { version = "0.8", default-features = false }
+```
+
+`default-features = false` drops bckt's render pipeline, so this pulls in 9
+crates instead of 170. Slug derivation, front matter, date parsing, and the
+post directory layout all come from bckt itself and cannot drift from it.
+
+One gap: bckt's `FrontMatter` has no escape hatch for custom keys, so
+`atproto_uri` is spliced in before the closing delimiter. bckt keeps unknown
+keys in each post's `extra` map, where templates can read it.
+
+## License
+
+MIT
