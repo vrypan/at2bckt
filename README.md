@@ -68,12 +68,18 @@ attached:
 atproto_did: "did:plc:z72i7hdynmk6r22z27h6tvur"
 atproto_rkey: "3mqafridzgk2e"
 atproto_uri: "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.post/3mqafridzgk2e"
+images:
+  - "img-1.webp"
+image_alts:
+  - "A rendering of the new \"Filters\" button and option fields…"
 ---
 
 v1.127 is live! We're rolling out improvements to search over the coming weeks.
-
-![A rendering of the new "Filters" button…](img-1.webp)
 ```
+
+The body is the post's text and nothing else. Media never appears in it as
+Markdown — images, videos, and the poster frame are all handed to the theme
+through front matter keys, so the theme decides the layout.
 
 | Post field | Becomes |
 |---|---|
@@ -81,9 +87,9 @@ v1.127 is live! We're rolling out improvements to search over the coming weeks.
 | `record.createdAt` | `date`, and the post directory's date |
 | `record.langs[0]` | `language` |
 | `#hashtag` facets | `tags` (plus anything from `--tags`) |
-| image embeds | `img-N.<ext>`, listed in `attached`, referenced with their alt text |
-| external link card | thumbnail as `link-thumb-N.<ext>`, plus title and description |
-| video embeds | poster frame as `video-thumb-N.<ext>` |
+| image embeds | `img-N.<ext>`, listed in `attached` and `images`, with alt text in `image_alts` |
+| external link card | thumbnail as `link-thumb-N.<ext>`, also listed in `images`, plus title and description in the body |
+| video embeds | original upload as `video-N.mp4`, listed in `attached` and in `videos`, plus the poster frame as `video-thumb-N.<ext>`, recorded as `og_image` |
 | — | `type`, from `--type` (default `note`) |
 | author DID | `atproto_did` |
 | record key | `atproto_rkey` |
@@ -127,6 +133,33 @@ particular can be used the way bckt's own `atproto_tid(date, slug)` function is
 — except here it is the real key the post already has upstream, not a derived
 one.
 
+### Rendering the media
+
+`images`, `image_alts`, `videos`, and `og_image` reach templates the same way
+the atproto fields do. Nothing is written into the Markdown body, so the
+template owns the layout:
+
+```jinja
+{% for image in post.images %}
+  <img src="{{ image }}" alt="{{ post.image_alts[loop.index0] }}">
+{% endfor %}
+
+{% for video in post.videos %}
+  <video controls playsinline poster="{{ post.og_image }}" src="{{ video }}"></video>
+{% endfor %}
+```
+
+`image_alts` is positional: `image_alts[i]` describes `images[i]`. Images posted
+without a description keep a blank entry rather than being skipped, which is
+what holds the indexes together. The key is omitted entirely when no image in
+the post has alt text, so guard with `post.image_alts` if your theme cannot take
+an undefined value.
+
+The poster frame is downloaded and attached, but deliberately not listed in
+`images` — a still sitting above the player it belongs to reads as a duplicate.
+It goes to `og_image`, which is both the post's natural preview image and, as
+above, the player's poster.
+
 The slug is derived from the post's leading words, falling back to the record
 key for posts with no text (an image on its own). Override it with `--slug`.
 
@@ -141,8 +174,13 @@ notes if you run the tool on each of its posts.
 accounts that have disabled logged-out visibility cannot be fetched; use
 `--appview` to point at a host that can serve them.
 
-**Video is not downloaded.** Only the poster frame is, since the video itself is
-served as HLS segments. The note links back to the original post.
+**Video comes from the author's PDS, not the AppView.** The AppView only serves
+transcoded HLS segments, so the original upload is fetched with
+`com.atproto.sync.getBlob` from the PDS named in the author's DID document
+(resolved through `plc.directory` for `did:plc:`, or `/.well-known/did.json` for
+`did:web:`). There is no size limit: a video is downloaded whole, however large.
+If the author's repository has moved or the blob is gone, the import fails
+rather than silently keeping only the poster frame.
 
 ## Text handling
 

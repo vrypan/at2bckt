@@ -52,32 +52,51 @@ pub fn build(
         body_text = strip_trailing_link(&body_text, &external.uri);
     }
 
+    // Videos are not served by the AppView at all, so importing one means a
+    // second hop: resolve the author's PDS and pull the original blob.
+    let pds = if has_video(view.embed.as_ref()) {
+        Some(client.resolve_pds(&post_ref.authority)?)
+    } else {
+        None
+    };
+    let video_source = pds.as_deref().map(|pds| VideoSource {
+        pds,
+        did: &post_ref.authority,
+    });
+
     let mut attachments = Vec::new();
-    let media = collect_media(view);
-    if !options.skip_attachments {
-        for (idx, item) in media.iter().enumerate() {
-            let (bytes, content_type) = client.fetch_blob(&item.url)?;
-            let name = format!(
+    let media = collect_media(view, video_source.as_ref());
+    let mut counters: Vec<(&str, usize)> = Vec::new();
+    for item in &media {
+        let (bytes, content_type) = if options.skip_attachments {
+            (Vec::new(), client.probe_content_type(&item.url))
+        } else {
+            client.fetch_blob(&item.url)?
+        };
+
+        let seq = match counters
+            .iter_mut()
+            .find(|(prefix, _)| *prefix == item.prefix)
+        {
+            Some((_, count)) => {
+                *count += 1;
+                *count
+            }
+            None => {
+                counters.push((item.prefix, 1));
+                1
+            }
+        };
+
+        attachments.push(Attachment {
+            name: format!(
                 "{}-{}.{}",
                 item.prefix,
-                idx + 1,
-                extension(&item.url, content_type.as_deref())
-            );
-            attachments.push(Attachment { name, bytes });
-        }
-    } else {
-        for (idx, item) in media.iter().enumerate() {
-            let content_type = client.probe_content_type(&item.url);
-            attachments.push(Attachment {
-                name: format!(
-                    "{}-{}.{}",
-                    item.prefix,
-                    idx + 1,
-                    extension(&item.url, content_type.as_deref())
-                ),
-                bytes: Vec::new(),
-            });
-        }
+                seq,
+                extension(&item.url, content_type.as_deref(), item.kind)
+            ),
+            bytes,
+        });
     }
 
     let slug = resolve_slug(options.slug.as_deref(), &view.record.text, &post_ref.rkey);
@@ -85,8 +104,23 @@ pub fn build(
     let file = post_file(&dir, &slug);
 
     let names: Vec<String> = attachments.iter().map(|a| a.name.clone()).collect();
-    let alts: Vec<String> = media.iter().map(|m| m.alt.clone()).collect();
-    let body = assemble_body(&body_text, &names, &alts, external_of(view));
+    let named = |wanted: MediaKind| -> Vec<String> {
+        media
+            .iter()
+            .zip(&names)
+            .filter(|(item, _)| item.kind == wanted)
+            .map(|(_, name)| name.clone())
+            .collect()
+    };
+    let images = named(MediaKind::Image);
+    let image_alts: Vec<String> = media
+        .iter()
+        .filter(|item| item.kind == MediaKind::Image)
+        .map(|item| item.alt.clone())
+        .collect();
+    let videos = named(MediaKind::Video);
+    let og_image = named(MediaKind::Poster).first().cloned();
+    let body = assemble_body(&body_text, external_of(view));
 
     let mut front = FrontMatter::new(slug, format_rfc3339(&date));
     front.post_type = non_empty(&options.post_type);
@@ -97,9 +131,15 @@ pub fn build(
     let at_uri = view.uri.clone();
     let front_matter = with_extra(
         &front.render(),
-        &at_uri,
-        &post_ref.authority,
-        &post_ref.rkey,
+        &Extra {
+            at_uri: &at_uri,
+            did: &post_ref.authority,
+            rkey: &post_ref.rkey,
+            images: &images,
+            image_alts: &image_alts,
+            videos: &videos,
+            og_image: og_image.as_deref(),
+        },
     );
     let contents = format!("{front_matter}\n{body}");
 
@@ -134,19 +174,44 @@ pub fn write(note: &Note, force: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum MediaKind {
+    /// Listed under `images`, with its alt text in `image_alts` at the same
+    /// index. Covers post images and link-card thumbnails alike.
+    Image,
+    /// Listed under the `videos` front matter key; templates decide how to
+    /// present it, so nothing is written into the body.
+    Video,
+    /// A video's poster frame. Downloaded and attached, but kept out of the
+    /// body: showing a still above the player it belongs to reads as a
+    /// duplicate. It becomes `og_image` instead.
+    Poster,
+}
+
 struct MediaItem {
     url: String,
     alt: String,
     prefix: &'static str,
+    kind: MediaKind,
 }
 
-fn collect_media(view: &PostView) -> Vec<MediaItem> {
+/// Where the author's original video blobs can be fetched from.
+struct VideoSource<'a> {
+    pds: &'a str,
+    did: &'a str,
+}
+
+fn collect_media(view: &PostView, video: Option<&VideoSource<'_>>) -> Vec<MediaItem> {
     let mut items = Vec::new();
-    collect_from_embed(view.embed.as_ref(), &mut items);
+    collect_from_embed(view.embed.as_ref(), video, &mut items);
     items
 }
 
-fn collect_from_embed(embed: Option<&Embed>, items: &mut Vec<MediaItem>) {
+fn collect_from_embed(
+    embed: Option<&Embed>,
+    video: Option<&VideoSource<'_>>,
+    items: &mut Vec<MediaItem>,
+) {
     match embed {
         Some(Embed::Images { images }) => {
             for image in images {
@@ -154,15 +219,29 @@ fn collect_from_embed(embed: Option<&Embed>, items: &mut Vec<MediaItem>) {
                     url: image.fullsize.clone(),
                     alt: image.alt.clone(),
                     prefix: "img",
+                    kind: MediaKind::Image,
                 });
             }
         }
-        Some(Embed::Video { thumbnail, alt }) => {
+        Some(Embed::Video {
+            cid,
+            thumbnail,
+            alt,
+        }) => {
             if let Some(thumb) = thumbnail {
                 items.push(MediaItem {
                     url: thumb.clone(),
                     alt: alt.clone().unwrap_or_default(),
                     prefix: "video-thumb",
+                    kind: MediaKind::Poster,
+                });
+            }
+            if let (Some(cid), Some(source)) = (cid, video) {
+                items.push(MediaItem {
+                    url: crate::bsky::blob_url(source.pds, source.did, cid),
+                    alt: alt.clone().unwrap_or_default(),
+                    prefix: "video",
+                    kind: MediaKind::Video,
                 });
             }
         }
@@ -172,11 +251,21 @@ fn collect_from_embed(embed: Option<&Embed>, items: &mut Vec<MediaItem>) {
                     url: thumb.clone(),
                     alt: external.title.clone(),
                     prefix: "link-thumb",
+                    kind: MediaKind::Image,
                 });
             }
         }
-        Some(Embed::RecordWithMedia { media }) => collect_from_embed(Some(media), items),
+        Some(Embed::RecordWithMedia { media }) => collect_from_embed(Some(media), video, items),
         Some(Embed::Other) | None => {}
+    }
+}
+
+/// True when the post carries a video the AppView will not serve as a file.
+fn has_video(embed: Option<&Embed>) -> bool {
+    match embed {
+        Some(Embed::Video { cid, .. }) => cid.is_some(),
+        Some(Embed::RecordWithMedia { media }) => has_video(Some(media)),
+        _ => false,
     }
 }
 
@@ -191,24 +280,14 @@ fn external_of(view: &PostView) -> Option<&ExternalView> {
     }
 }
 
-fn assemble_body(
-    text: &str,
-    attachment_names: &[String],
-    alts: &[String],
-    external: Option<&ExternalView>,
-) -> String {
+/// No media reaches the body: images, videos, and the poster frame are all
+/// carried by front matter keys so the theme decides how they are laid out.
+/// Only the post's own text and its link card end up here.
+fn assemble_body(text: &str, external: Option<&ExternalView>) -> String {
     let mut body = String::new();
     if !text.trim().is_empty() {
         body.push_str(text.trim_end());
         body.push('\n');
-    }
-
-    for (idx, name) in attachment_names.iter().enumerate() {
-        let alt = alts.get(idx).map(String::as_str).unwrap_or_default();
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        body.push_str(&format!("![{}]({})\n", escape_alt(alt), name));
     }
 
     if let Some(external) = external {
@@ -336,17 +415,50 @@ fn slug_from_text(text: &str) -> String {
     }
 }
 
+/// Front matter keys bckt's own `FrontMatter` does not know about.
+struct Extra<'a> {
+    at_uri: &'a str,
+    did: &'a str,
+    rkey: &'a str,
+    images: &'a [String],
+    /// Alt text positionally matching `images`, so `image_alts[i]` describes
+    /// `images[i]`. Entries are blank for images posted without a description
+    /// rather than omitted, which is what keeps the indexes lined up.
+    image_alts: &'a [String],
+    videos: &'a [String],
+    og_image: Option<&'a str>,
+}
+
+/// Emits `key:` with one quoted item per line, or nothing when empty.
+fn push_list(out: &mut String, key: &str, values: &[String]) {
+    if values.is_empty() {
+        return;
+    }
+    out.push_str(&format!("{}:\n", key));
+    for value in values {
+        out.push_str(&format!("  - \"{}\"\n", yaml_escape(value)));
+    }
+}
+
 /// bckt's `FrontMatter` has no escape hatch for custom keys, so the provenance
 /// fields are spliced in ahead of the closing delimiter. bckt collects unknown
 /// keys into each post's `extra` map and flattens that map onto the post
 /// itself, so templates read them as `post.atproto_rkey`. There is no `extra`
 /// object to reach through: `post.extra.atproto_rkey` is an undefined-value
 /// error, not a blank.
-fn with_extra(rendered: &str, at_uri: &str, did: &str, rkey: &str) -> String {
+fn with_extra(rendered: &str, extra: &Extra<'_>) -> String {
     let mut lines = String::new();
-    lines.push_str(&format!("atproto_did: \"{}\"\n", yaml_escape(did)));
-    lines.push_str(&format!("atproto_rkey: \"{}\"\n", yaml_escape(rkey)));
-    lines.push_str(&format!("atproto_uri: \"{}\"\n", yaml_escape(at_uri)));
+    lines.push_str(&format!("atproto_did: \"{}\"\n", yaml_escape(extra.did)));
+    lines.push_str(&format!("atproto_rkey: \"{}\"\n", yaml_escape(extra.rkey)));
+    lines.push_str(&format!("atproto_uri: \"{}\"\n", yaml_escape(extra.at_uri)));
+    if let Some(image) = extra.og_image {
+        lines.push_str(&format!("og_image: \"{}\"\n", yaml_escape(image)));
+    }
+    push_list(&mut lines, "images", extra.images);
+    if extra.image_alts.iter().any(|alt| !alt.trim().is_empty()) {
+        push_list(&mut lines, "image_alts", extra.image_alts);
+    }
+    push_list(&mut lines, "videos", extra.videos);
 
     match rendered.rfind("---\n") {
         Some(idx) if idx > 0 => {
@@ -360,11 +472,18 @@ fn with_extra(rendered: &str, at_uri: &str, did: &str, rkey: &str) -> String {
     }
 }
 
+/// Escapes for a double-quoted YAML scalar. Alt text is user-written and
+/// routinely spans lines, which a literal newline inside the quotes would not
+/// survive.
 fn yaml_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
 }
 
-fn extension(url: &str, content_type: Option<&str>) -> String {
+fn extension(url: &str, content_type: Option<&str>, kind: MediaKind) -> String {
     if let Some(ct) = content_type {
         match ct {
             "image/jpeg" => return "jpg".to_string(),
@@ -372,10 +491,15 @@ fn extension(url: &str, content_type: Option<&str>) -> String {
             "image/webp" => return "webp".to_string(),
             "image/gif" => return "gif".to_string(),
             "image/avif" => return "avif".to_string(),
+            "video/mp4" => return "mp4".to_string(),
+            "video/webm" => return "webm".to_string(),
+            "video/quicktime" => return "mov".to_string(),
             _ => {}
         }
     }
 
+    // A `getBlob` URL carries no file name, so only image URLs are worth
+    // inspecting for an extension.
     let path = url.split(['?', '#']).next().unwrap_or(url);
     if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str())
         && ext.len() <= 5
@@ -384,27 +508,188 @@ fn extension(url: &str, content_type: Option<&str>) -> String {
         return ext.to_ascii_lowercase();
     }
 
-    "jpg".to_string()
+    match kind {
+        MediaKind::Image | MediaKind::Poster => "jpg".to_string(),
+        MediaKind::Video => "mp4".to_string(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sample_extra() -> Extra<'static> {
+        Extra {
+            at_uri: "at://did:plc:abc/app.bsky.feed.post/3k2",
+            did: "did:plc:abc",
+            rkey: "3k2",
+            images: &[],
+            image_alts: &[],
+            videos: &[],
+            og_image: None,
+        }
+    }
+
     #[test]
     fn extension_prefers_content_type() {
-        assert_eq!(extension("https://cdn/x@jpeg", Some("image/png")), "png");
+        assert_eq!(
+            extension("https://cdn/x@jpeg", Some("image/png"), MediaKind::Image),
+            "png"
+        );
+        assert_eq!(
+            extension(
+                "https://pds/xrpc/com.atproto.sync.getBlob?did=did:plc:abc&cid=bafy",
+                Some("video/mp4"),
+                MediaKind::Video
+            ),
+            "mp4"
+        );
     }
 
     #[test]
     fn extension_falls_back_to_url_then_default() {
-        assert_eq!(extension("https://cdn/photo.WEBP", None), "webp");
-        assert_eq!(extension("https://cdn/blob@jpeg", None), "jpg");
+        assert_eq!(
+            extension("https://cdn/photo.WEBP", None, MediaKind::Image),
+            "webp"
+        );
+        assert_eq!(
+            extension("https://cdn/blob@jpeg", None, MediaKind::Image),
+            "jpg"
+        );
+        assert_eq!(
+            extension(
+                "https://pds/xrpc/com.atproto.sync.getBlob",
+                None,
+                MediaKind::Video
+            ),
+            "mp4"
+        );
     }
 
     #[test]
     fn extension_ignores_query_strings() {
-        assert_eq!(extension("https://cdn/a.png?v=2", None), "png");
+        assert_eq!(
+            extension("https://cdn/a.png?v=2", None, MediaKind::Image),
+            "png"
+        );
+    }
+
+    #[test]
+    fn video_embed_yields_a_thumbnail_and_the_original_blob() {
+        let embed = Embed::Video {
+            cid: Some("bafkreivideo".to_string()),
+            thumbnail: Some("https://video.bsky.app/watch/did/bafkreivideo/thumbnail.jpg".into()),
+            alt: Some("a clip".to_string()),
+        };
+        let source = VideoSource {
+            pds: "https://pds.example",
+            did: "did:plc:abc",
+        };
+        let mut items = Vec::new();
+        collect_from_embed(Some(&embed), Some(&source), &mut items);
+
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, MediaKind::Poster);
+        assert_eq!(items[1].kind, MediaKind::Video);
+        assert!(items[1].url.contains("com.atproto.sync.getBlob"));
+        assert!(items[1].url.contains("cid=bafkreivideo"));
+    }
+
+    #[test]
+    fn video_is_skipped_when_the_pds_is_unknown() {
+        let embed = Embed::Video {
+            cid: Some("bafkreivideo".to_string()),
+            thumbnail: None,
+            alt: None,
+        };
+        let mut items = Vec::new();
+        collect_from_embed(Some(&embed), None, &mut items);
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn record_with_media_video_is_detected() {
+        let embed = Embed::RecordWithMedia {
+            media: Box::new(Embed::Video {
+                cid: Some("bafkreivideo".to_string()),
+                thumbnail: None,
+                alt: None,
+            }),
+        };
+        assert!(has_video(Some(&embed)));
+        assert!(!has_video(Some(&Embed::Other)));
+    }
+
+    #[test]
+    fn with_extra_lists_images_with_their_alts() {
+        let front = FrontMatter::new("s", "2024-01-01T00:00:00Z").render();
+        let out = with_extra(
+            &front,
+            &Extra {
+                images: &["img-1.jpg".to_string(), "img-2.jpg".to_string()],
+                image_alts: &["a cat".to_string(), String::new()],
+                ..sample_extra()
+            },
+        );
+
+        let body = out.trim_start_matches("---\n").trim_end_matches("---\n");
+        let parsed: serde_json::Value = serde_yaml::from_str(body).expect("front matter is YAML");
+        assert_eq!(parsed["images"][1], "img-2.jpg");
+        assert_eq!(parsed["image_alts"][0], "a cat");
+        // Blank entries are kept so the two lists stay index-aligned.
+        assert_eq!(parsed["image_alts"][1], "");
+    }
+
+    #[test]
+    fn alt_text_key_is_omitted_when_no_image_is_described() {
+        let front = FrontMatter::new("s", "2024-01-01T00:00:00Z").render();
+        let out = with_extra(
+            &front,
+            &Extra {
+                images: &["img-1.jpg".to_string()],
+                image_alts: &[String::new()],
+                ..sample_extra()
+            },
+        );
+        assert!(out.contains("images:\n"), "{out}");
+        assert!(!out.contains("image_alts:"), "{out}");
+    }
+
+    #[test]
+    fn multiline_alt_text_stays_valid_yaml() {
+        let front = FrontMatter::new("s", "2024-01-01T00:00:00Z").render();
+        let out = with_extra(
+            &front,
+            &Extra {
+                images: &["img-1.jpg".to_string()],
+                image_alts: &["line one\nline \"two\"".to_string()],
+                ..sample_extra()
+            },
+        );
+
+        let body = out.trim_start_matches("---\n").trim_end_matches("---\n");
+        let parsed: serde_json::Value = serde_yaml::from_str(body).expect("front matter is YAML");
+        assert_eq!(parsed["image_alts"][0], "line one\nline \"two\"");
+    }
+
+    #[test]
+    fn with_extra_lists_videos() {
+        let front = FrontMatter::new("s", "2024-01-01T00:00:00Z").render();
+        let out = with_extra(
+            &front,
+            &Extra {
+                videos: &["video-1.mp4".to_string()],
+                og_image: Some("video-thumb-1.jpg"),
+                ..sample_extra()
+            },
+        );
+        assert!(out.contains("videos:\n  - \"video-1.mp4\"\n"), "{out}");
+        assert!(out.contains("og_image: \"video-thumb-1.jpg\"\n"), "{out}");
+
+        let body = out.trim_start_matches("---\n").trim_end_matches("---\n");
+        let parsed: serde_json::Value = serde_yaml::from_str(body).expect("front matter is YAML");
+        assert_eq!(parsed["videos"][0], "video-1.mp4");
+        assert_eq!(parsed["og_image"], "video-thumb-1.jpg");
     }
 
     #[test]
@@ -447,12 +732,7 @@ mod tests {
     #[test]
     fn with_extra_inserts_before_closing_delimiter() {
         let front = FrontMatter::new("s", "2024-01-01T00:00:00Z").render();
-        let out = with_extra(
-            &front,
-            "at://did:plc:abc/app.bsky.feed.post/3k2",
-            "did:plc:abc",
-            "3k2",
-        );
+        let out = with_extra(&front, &sample_extra());
         assert!(
             out.contains("atproto_uri: \"at://did:plc:abc/app.bsky.feed.post/3k2\"\n---\n"),
             "{out}"
@@ -465,9 +745,10 @@ mod tests {
         let front = FrontMatter::new("s", "2024-01-01T00:00:00Z").render();
         let out = with_extra(
             &front,
-            "at://did:plc:abc/app.bsky.feed.post/3k2",
-            "did:plc:abc",
-            "3k2abcxyz",
+            &Extra {
+                rkey: "3k2abcxyz",
+                ..sample_extra()
+            },
         );
         assert!(out.contains("atproto_rkey: \"3k2abcxyz\"\n"), "{out}");
     }
@@ -477,9 +758,10 @@ mod tests {
         let front = FrontMatter::new("s", "2024-01-01T00:00:00Z").render();
         let out = with_extra(
             &front,
-            "at://did:plc:abc/app.bsky.feed.post/3k2",
-            "did:plc:abc",
-            "3k2abcxyz",
+            &Extra {
+                rkey: "3k2abcxyz",
+                ..sample_extra()
+            },
         );
         let body = out.trim_start_matches("---\n").trim_end_matches("---\n");
 
@@ -535,20 +817,13 @@ mod tests {
     }
 
     #[test]
-    fn body_places_images_after_text() {
-        let body = assemble_body(
-            "hello",
-            &["img-1.jpg".to_string()],
-            &["a cat".to_string()],
-            None,
-        );
-        assert_eq!(body, "hello\n\n![a cat](img-1.jpg)\n");
+    fn body_is_just_the_text() {
+        assert_eq!(assemble_body("hello", None), "hello\n");
     }
 
     #[test]
-    fn body_handles_image_only_posts() {
-        let body = assemble_body("", &["img-1.jpg".to_string()], &[String::new()], None);
-        assert_eq!(body, "![](img-1.jpg)\n");
+    fn body_of_a_media_only_post_is_empty() {
+        assert_eq!(assemble_body("", None), "");
     }
 
     #[test]
@@ -559,7 +834,7 @@ mod tests {
             description: "Some words".to_string(),
             thumb: None,
         };
-        let body = assemble_body("look", &[], &[], Some(&external));
+        let body = assemble_body("look", Some(&external));
         assert_eq!(
             body,
             "look\n\n[A Title](https://example.com)\n\nSome words\n"
@@ -567,17 +842,15 @@ mod tests {
     }
 
     #[test]
-    fn alt_text_cannot_break_out_of_the_image() {
-        let body = assemble_body(
-            "",
-            &["img-1.jpg".to_string()],
-            &["a](x) b".to_string()],
-            None,
-        );
-        assert!(
-            body.starts_with(r"![a\]\(x) b]") || body.contains(r"\]"),
-            "{body}"
-        );
-        assert!(body.ends_with("(img-1.jpg)\n"), "{body}");
+    fn card_title_cannot_break_out_of_the_link() {
+        let external = ExternalView {
+            uri: "https://example.com".to_string(),
+            title: "a](x) b".to_string(),
+            description: String::new(),
+            thumb: None,
+        };
+        let body = assemble_body("", Some(&external));
+        assert!(body.contains(r"\]"), "{body}");
+        assert!(body.ends_with("(https://example.com)\n"), "{body}");
     }
 }

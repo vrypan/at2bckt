@@ -8,8 +8,13 @@ use crate::uri::PostRef;
 /// out of logged-out visibility.
 const DEFAULT_APPVIEW: &str = "https://public.api.bsky.app";
 
-/// Blobs larger than this are refused rather than streamed into memory.
-const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+/// Directory used to resolve `did:plc:` identifiers to their DID document.
+const PLC_DIRECTORY: &str = "https://plc.directory";
+
+/// No cap on blob size: videos routinely run to tens of megabytes and the
+/// user decides what is worth downloading. ureq needs an explicit ceiling, so
+/// the limit is raised out of the way rather than removed.
+const MAX_BLOB_BYTES: u64 = u64::MAX;
 
 pub struct Client {
     appview: String,
@@ -70,6 +75,23 @@ impl Client {
             self.get_json(&url, &format!("resolving handle '{}'", post.authority))?;
 
         Ok(resolved.did)
+    }
+
+    /// Finds the PDS that hosts a DID's repository and blobs.
+    ///
+    /// The AppView only ever hands out transcoded HLS for videos, so the
+    /// original upload has to come from the author's own PDS.
+    pub fn resolve_pds(&self, did: &str) -> Result<String> {
+        let url = did_doc_url(did)?;
+        let doc: DidDocument = self.get_json(&url, &format!("resolving PDS for {}", did))?;
+
+        doc.service
+            .into_iter()
+            .find(|service| {
+                service.id.ends_with("#atproto_pds") || service.kind == "AtprotoPersonalDataServer"
+            })
+            .map(|service| service.endpoint.trim_end_matches('/').to_string())
+            .with_context(|| format!("DID document for {} lists no PDS", did))
     }
 
     /// Fetches a single post record view.
@@ -140,6 +162,63 @@ impl Client {
     }
 }
 
+/// URL of the DID document for a `did:plc:` or `did:web:` identifier.
+fn did_doc_url(did: &str) -> Result<String> {
+    if let Some(rest) = did.strip_prefix("did:plc:") {
+        if rest.is_empty() {
+            bail!("malformed DID '{}'", did);
+        }
+        return Ok(format!("{}/{}", PLC_DIRECTORY, did));
+    }
+
+    if let Some(rest) = did.strip_prefix("did:web:") {
+        // did:web encodes path segments as colons; a bare host means the
+        // document sits under /.well-known/.
+        let mut parts = rest.split(':').map(percent_decode);
+        let host = parts.next().filter(|h| !h.is_empty());
+        let Some(host) = host else {
+            bail!("malformed DID '{}'", did);
+        };
+        let path: Vec<String> = parts.collect();
+        if path.is_empty() {
+            return Ok(format!("https://{}/.well-known/did.json", host));
+        }
+        return Ok(format!("https://{}/{}/did.json", host, path.join("/")));
+    }
+
+    bail!("unsupported DID method in '{}'", did)
+}
+
+/// URL that serves a blob straight from the repository that holds it.
+pub fn blob_url(pds: &str, did: &str, cid: &str) -> String {
+    format!(
+        "{}/xrpc/com.atproto.sync.getBlob?did={}&cid={}",
+        pds.trim_end_matches('/'),
+        urlencode(did),
+        urlencode(cid)
+    )
+}
+
+/// Minimal percent-decoding for the `%3A` that did:web uses for ports.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&value[idx + 1..idx + 3], 16)
+        {
+            out.push(byte as char);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx] as char);
+        idx += 1;
+    }
+    out
+}
+
 fn urlencode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -162,6 +241,22 @@ struct XrpcError {
 #[derive(Debug, Deserialize)]
 struct ResolveHandle {
     did: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DidDocument {
+    #[serde(default)]
+    service: Vec<DidService>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DidService {
+    #[serde(default)]
+    id: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(rename = "serviceEndpoint")]
+    endpoint: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -246,6 +341,9 @@ pub enum Embed {
     Images { images: Vec<ImageView> },
     #[serde(rename = "app.bsky.embed.video#view")]
     Video {
+        /// CID of the uploaded blob, which is what `getBlob` needs. The
+        /// `playlist` URL alongside it only serves transcoded HLS segments.
+        cid: Option<String>,
         thumbnail: Option<String>,
         alt: Option<String>,
     },
@@ -299,6 +397,60 @@ mod tests {
             }
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_video_embed_with_blob_cid() {
+        let json = r#"{
+            "$type": "app.bsky.embed.video#view",
+            "cid": "bafkreivideo",
+            "playlist": "https://video.bsky.app/watch/did/bafkreivideo/playlist.m3u8",
+            "thumbnail": "https://video.bsky.app/watch/did/bafkreivideo/thumbnail.jpg"
+        }"#;
+        match serde_json::from_str::<Embed>(json).unwrap() {
+            Embed::Video { cid, thumbnail, .. } => {
+                assert_eq!(cid.as_deref(), Some("bafkreivideo"));
+                assert!(thumbnail.is_some());
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn did_doc_url_covers_plc_and_web() {
+        assert_eq!(
+            did_doc_url("did:plc:abc").unwrap(),
+            "https://plc.directory/did:plc:abc"
+        );
+        assert_eq!(
+            did_doc_url("did:web:example.com").unwrap(),
+            "https://example.com/.well-known/did.json"
+        );
+        assert_eq!(
+            did_doc_url("did:web:example.com:user:alice").unwrap(),
+            "https://example.com/user/alice/did.json"
+        );
+        assert!(did_doc_url("did:key:zabc").is_err());
+    }
+
+    #[test]
+    fn blob_url_escapes_the_did() {
+        assert_eq!(
+            blob_url("https://pds.example/", "did:plc:abc", "bafkrei"),
+            "https://pds.example/xrpc/com.atproto.sync.getBlob?did=did%3Aplc%3Aabc&cid=bafkrei"
+        );
+    }
+
+    #[test]
+    fn did_document_yields_the_pds_endpoint() {
+        let doc: DidDocument = serde_json::from_str(
+            r##"{"service": [
+                {"id": "#atproto_pds", "type": "AtprotoPersonalDataServer",
+                 "serviceEndpoint": "https://inkcap.example/"}
+            ]}"##,
+        )
+        .unwrap();
+        assert_eq!(doc.service[0].endpoint, "https://inkcap.example/");
     }
 
     #[test]
