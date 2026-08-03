@@ -30,8 +30,10 @@ pub fn to_markdown(text: &str, facets: &[Facet]) -> String {
             continue; // overlaps something already emitted
         }
         out.push_str(&escape(&text[cursor..facet.index.byte_start]));
-        let slice = &text[facet.index.byte_start..facet.index.byte_end];
-        out.push_str(&render_facet(slice, facet));
+        out.push_str(&render_facet(
+            &text[facet.index.byte_start..facet.index.byte_end],
+            facet,
+        ));
         cursor = facet.index.byte_end;
     }
 
@@ -39,29 +41,71 @@ pub fn to_markdown(text: &str, facets: &[Facet]) -> String {
     hard_breaks(&out)
 }
 
-fn render_facet(display: &str, facet: &Facet) -> String {
-    match facet.primary_feature() {
+fn render_facet(slice: &str, facet: &Facet) -> String {
+    // Facet ranges are not always tight around the text they describe: bridged
+    // posts routinely hand out a link facet whose range swallows the blank line
+    // before it. Whitespace at either end is pushed outside the link so it
+    // still reads as a paragraph break, and never lands inside the brackets.
+    let display = slice.trim();
+    if display.is_empty() {
+        return escape(slice);
+    }
+    let lead = &slice[..slice.len() - slice.trim_start().len()];
+    let trail = &slice[lead.len() + display.len()..];
+
+    let linked = match facet.primary_feature() {
         Some(FacetFeature::Link { uri }) => {
-            format!("[{}]({})", escape(display), escape_url(uri))
+            format!("[{}]({})", link_text(display), escape_url(uri))
         }
         Some(FacetFeature::Mention { did }) => {
             format!(
                 "[{}](https://bsky.app/profile/{})",
-                escape(display),
+                link_text(display),
                 escape_url(did)
             )
         }
         // Hashtags are lifted into front matter tags; the text stays literal.
         Some(FacetFeature::Tag { .. }) | Some(FacetFeature::Unknown) | None => escape(display),
-    }
+    };
+
+    format!("{}{}{}", escape(lead), linked, escape(trail))
+}
+
+/// Escapes link text, flattening any newline left inside it. A hard break or
+/// blank line between the brackets breaks the link apart, so a facet spanning
+/// several lines is rendered as one line of link text.
+fn link_text(display: &str) -> String {
+    escape(display).replace(['\r', '\n'], " ")
 }
 
 /// Escapes Markdown and HTML metacharacters in third-party text.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut at_line_start = true;
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&escape_line(line));
+    }
+    out
+}
 
-    for ch in text.chars() {
+fn escape_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+
+    // "1." opening a line is an ordered-list marker. Escaping the delimiter
+    // keeps the digits readable and stops the line becoming a list item —
+    // which matters beyond looks, because a trailing hard-break backslash at
+    // the end of a list item renders as a literal backslash.
+    if let Some(digits) = ordered_marker_digits(line) {
+        out.push_str(&line[..digits]);
+        out.push('\\');
+        rest = &line[digits..];
+    }
+
+    let mut at_line_start = out.is_empty();
+    for ch in rest.chars() {
         match ch {
             '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '&' => {
                 out.push('\\');
@@ -72,10 +116,6 @@ fn escape(text: &str) -> String {
                 out.push('\\');
                 out.push(ch);
                 at_line_start = false;
-            }
-            '\n' => {
-                out.push('\n');
-                at_line_start = true;
             }
             ' ' | '\t' => {
                 out.push(ch);
@@ -88,6 +128,25 @@ fn escape(text: &str) -> String {
     }
 
     out
+}
+
+/// Length of the digit run opening an ordered-list marker, if the line starts
+/// with one. CommonMark allows up to nine digits, then `.` or `)`, then a
+/// space, tab, or the end of the line.
+fn ordered_marker_digits(line: &str) -> Option<usize> {
+    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+
+    let mut after = line[digits..].chars();
+    if !matches!(after.next(), Some('.') | Some(')')) {
+        return None;
+    }
+    match after.next() {
+        None | Some(' ') | Some('\t') => Some(digits),
+        _ => None,
+    }
 }
 
 /// Parentheses would terminate a Markdown link target early.
@@ -228,6 +287,25 @@ mod tests {
     }
 
     #[test]
+    fn numbered_lines_do_not_become_an_ordered_list() {
+        // Without this the hard break lands at the end of a list item, where
+        // CommonMark renders the backslash literally instead of as a break.
+        assert_eq!(
+            to_markdown("1. first\n2. second", &[]),
+            "1\\. first\\\n2\\. second"
+        );
+        assert_eq!(to_markdown("42) go", &[]), "42\\) go");
+    }
+
+    #[test]
+    fn a_number_that_is_not_a_list_marker_is_left_alone() {
+        assert_eq!(to_markdown("3.14 is pi", &[]), "3.14 is pi");
+        assert_eq!(to_markdown("in 2026. later", &[]), "in 2026. later");
+        // More than nine digits cannot open a list.
+        assert_eq!(to_markdown("1234567890. x", &[]), "1234567890. x");
+    }
+
+    #[test]
     fn dash_inside_a_line_is_left_alone() {
         assert_eq!(to_markdown("well-known", &[]), "well-known");
     }
@@ -240,6 +318,34 @@ mod tests {
     #[test]
     fn blank_lines_stay_paragraph_breaks() {
         assert_eq!(to_markdown("one\n\ntwo", &[]), "one\n\ntwo");
+    }
+
+    #[test]
+    fn whitespace_inside_a_facet_range_stays_outside_the_link() {
+        // Bridgy's link facets start at the blank line before the link text.
+        let text = "done \n\n[Original post]";
+        let facets = vec![link_facet(5, text.len(), "https://woof.tech/@a/1")];
+        assert_eq!(
+            to_markdown(text, &facets),
+            "done \n\n[\\[Original post\\]](https://woof.tech/@a/1)"
+        );
+    }
+
+    #[test]
+    fn a_link_spanning_lines_becomes_one_line_of_link_text() {
+        let text = "see one\ntwo now";
+        let facets = vec![link_facet(4, 11, "https://example.com")];
+        let out = to_markdown(text, &facets);
+        assert_eq!(out, "see [one two](https://example.com) now");
+        // No hard break may survive between the brackets.
+        assert!(!out.contains("\\\n"), "{out}");
+    }
+
+    #[test]
+    fn an_all_whitespace_facet_is_not_turned_into_a_link() {
+        let text = "a \n b";
+        let facets = vec![link_facet(1, 4, "https://example.com")];
+        assert_eq!(to_markdown(text, &facets), "a \\\n b");
     }
 
     #[test]
