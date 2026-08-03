@@ -91,7 +91,7 @@ pub fn build(
     front.attached = names;
 
     let at_uri = view.uri.clone();
-    let contents = with_extra(&front.render(), &at_uri) + "\n" + &body;
+    let contents = with_extra(&front.render(), &at_uri, &post_ref.rkey) + "\n" + &body;
 
     Ok(Note {
         dir,
@@ -326,21 +326,31 @@ fn slug_from_text(text: &str) -> String {
     }
 }
 
-/// bckt's `FrontMatter` has no escape hatch for custom keys, so the
-/// provenance field is spliced in ahead of the closing delimiter. bckt keeps
-/// unknown keys in each post's `extra` map, where templates can read it.
-fn with_extra(rendered: &str, at_uri: &str) -> String {
-    let line = format!("atproto_uri: \"{}\"\n", at_uri);
+/// bckt's `FrontMatter` has no escape hatch for custom keys, so the provenance
+/// fields are spliced in ahead of the closing delimiter. bckt collects unknown
+/// keys into each post's `extra` map and flattens that map onto the post
+/// itself, so templates read them as `post.atproto_rkey`. There is no `extra`
+/// object to reach through: `post.extra.atproto_rkey` is an undefined-value
+/// error, not a blank.
+fn with_extra(rendered: &str, at_uri: &str, rkey: &str) -> String {
+    let mut lines = String::new();
+    lines.push_str(&format!("atproto_rkey: \"{}\"\n", yaml_escape(rkey)));
+    lines.push_str(&format!("atproto_uri: \"{}\"\n", yaml_escape(at_uri)));
+
     match rendered.rfind("---\n") {
         Some(idx) if idx > 0 => {
-            let mut out = String::with_capacity(rendered.len() + line.len());
+            let mut out = String::with_capacity(rendered.len() + lines.len());
             out.push_str(&rendered[..idx]);
-            out.push_str(&line);
+            out.push_str(&lines);
             out.push_str(&rendered[idx..]);
             out
         }
-        _ => format!("{}{}", rendered, line),
+        _ => format!("{}{}", rendered, lines),
     }
+}
+
+fn yaml_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn extension(url: &str, content_type: Option<&str>) -> String {
@@ -426,12 +436,41 @@ mod tests {
     #[test]
     fn with_extra_inserts_before_closing_delimiter() {
         let front = FrontMatter::new("s", "2024-01-01T00:00:00Z").render();
-        let out = with_extra(&front, "at://did:plc:abc/app.bsky.feed.post/3k2");
+        let out = with_extra(&front, "at://did:plc:abc/app.bsky.feed.post/3k2", "3k2");
         assert!(
             out.contains("atproto_uri: \"at://did:plc:abc/app.bsky.feed.post/3k2\"\n---\n"),
             "{out}"
         );
         assert_eq!(out.matches("---").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn with_extra_records_the_record_key() {
+        let front = FrontMatter::new("s", "2024-01-01T00:00:00Z").render();
+        let out = with_extra(
+            &front,
+            "at://did:plc:abc/app.bsky.feed.post/3k2",
+            "3k2abcxyz",
+        );
+        assert!(out.contains("atproto_rkey: \"3k2abcxyz\"\n"), "{out}");
+    }
+
+    #[test]
+    fn extra_fields_parse_as_yaml_with_the_expected_keys() {
+        let front = FrontMatter::new("s", "2024-01-01T00:00:00Z").render();
+        let out = with_extra(
+            &front,
+            "at://did:plc:abc/app.bsky.feed.post/3k2",
+            "3k2abcxyz",
+        );
+        let body = out.trim_start_matches("---\n").trim_end_matches("---\n");
+
+        let parsed: serde_json::Value = serde_yaml::from_str(body).expect("front matter is YAML");
+        assert_eq!(parsed["atproto_rkey"], "3k2abcxyz");
+        assert_eq!(
+            parsed["atproto_uri"],
+            "at://did:plc:abc/app.bsky.feed.post/3k2"
+        );
     }
 
     #[test]
