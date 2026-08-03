@@ -34,6 +34,7 @@ Arguments:
 Options:
       --slug <SLUG>          Slug for the new post (defaults to the post's leading words)
       --tags <TAGS>          Comma-separated tags to add on top of the post's hashtags
+      --type <TYPE>          Post type stored as `type` in front matter [default: note]
       --posts-dir <DIR>      Destination posts directory (defaults to <project>/posts)
       --dry-run              Show what would be written without downloading or writing
       --force                Overwrite the destination directory if it already exists
@@ -82,12 +83,17 @@ v1.127 is live! We're rolling out improvements to search over the coming weeks.
 | image embeds | `img-N.<ext>`, listed in `attached`, referenced with their alt text |
 | external link card | thumbnail as `link-thumb-N.<ext>`, plus title and description |
 | video embeds | poster frame as `video-thumb-N.<ext>` |
-| — | `type: note`, always |
+| — | `type`, from `--type` (default `note`) |
 | record key | `atproto_rkey` |
 | — | `atproto_uri`, recording where the note came from |
 
-Notes have no title, matching how bckt's `micro` and `microx` themes present
-them.
+Imported posts have no title, matching how bckt's `micro` and `microx` themes
+present notes.
+
+`--type` sets the front matter `type`, which is what themes switch on to pick a
+template (`post-note.html` for `note`). Pass `--type link` to file imports under
+your own type, or `--type ""` to omit the key entirely and let the theme fall
+back to its default post template.
 
 ### Reading the atproto fields in a template
 

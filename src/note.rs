@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use bckt::post::{FrontMatter, format_rfc3339, parse_datetime, post_dir, post_file, slugify};
+use bckt::post::{
+    FrontMatter, format_rfc3339, non_empty, parse_datetime, post_dir, post_file, slugify,
+};
 use time::OffsetDateTime;
 
 use crate::bsky::{Client, Embed, ExternalView, FacetFeature, PostView};
@@ -14,6 +16,8 @@ const SLUG_MAX_LEN: usize = 60;
 
 pub struct Options {
     pub slug: Option<String>,
+    /// Value for the front matter `type` key; blank omits the key entirely.
+    pub post_type: String,
     pub extra_tags: Vec<String>,
     pub posts_root: PathBuf,
     pub skip_attachments: bool,
@@ -85,7 +89,7 @@ pub fn build(
     let body = assemble_body(&body_text, &names, &alts, external_of(view));
 
     let mut front = FrontMatter::new(slug, format_rfc3339(&date));
-    front.post_type = Some("note".to_string());
+    front.post_type = non_empty(&options.post_type);
     front.tags = merge_tags(view, &options.extra_tags);
     front.language = view.record.langs.first().cloned();
     front.attached = names;

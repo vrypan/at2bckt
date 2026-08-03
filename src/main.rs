@@ -24,6 +24,9 @@ struct Cli {
     /// Comma-separated tags to add on top of the post's hashtags
     #[arg(long)]
     tags: Option<String>,
+    /// Post type stored as `type` in front matter (pass an empty value to omit it)
+    #[arg(long = "type", value_name = "TYPE", default_value = "note")]
+    post_type: String,
     /// Destination posts directory (defaults to `<project>/posts`)
     #[arg(long)]
     posts_dir: Option<PathBuf>,
@@ -71,6 +74,7 @@ fn run() -> Result<()> {
 
     let options = note::Options {
         slug: cli.slug.clone(),
+        post_type: cli.post_type.clone(),
         extra_tags: cli.tags.as_deref().map(normalize_tags).unwrap_or_default(),
         posts_root,
         skip_attachments: cli.dry_run,
