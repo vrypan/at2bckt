@@ -1,5 +1,10 @@
 # at2bckt
 
+> [!NOTE]
+> at2bckt is designed to fit the very specific needs and design of blog.vrypan.net.
+> 
+> The resulting front matter, etc, may not be 100% used by your bckt template.
+
 Import an [atproto](https://atproto.com) post into a [bckt](https://github.com/vrypan/bckt)
 blog as a note.
 
