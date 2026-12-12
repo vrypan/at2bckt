@@ -173,19 +173,71 @@ pub fn write(note: &Note, force: bool) -> Result<()> {
             );
         }
     }
-    std::fs::create_dir_all(&note.dir)
-        .with_context(|| format!("failed to create {}", note.dir.display()))?;
 
+    let parent = note.dir.parent().unwrap_or(Path::new("."));
+    let name = note.dir.file_name().unwrap_or_default().to_string_lossy();
+    let staging = parent.join(format!(".{}.{}.tmp", name, std::process::id()));
+    std::fs::create_dir_all(&staging)
+        .with_context(|| format!("failed to create {}", staging.display()))?;
+
+    let result = write_files(note, &staging).and_then(|()| publish(note, &staging));
+    if staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn write_files(note: &Note, dir: &Path) -> Result<()> {
     for attachment in &note.attachments {
-        let path = note.dir.join(&attachment.name);
+        let path = dir.join(&attachment.name);
         std::fs::write(&path, &attachment.bytes)
             .with_context(|| format!("failed to write {}", path.display()))?;
     }
 
-    std::fs::write(&note.file, &note.contents)
-        .with_context(|| format!("failed to write {}", note.file.display()))?;
+    let path = dir.join(note.file.file_name().unwrap_or_default());
+    std::fs::write(&path, &note.contents)
+        .with_context(|| format!("failed to write {}", path.display()))
+}
 
+/// Moves the staged files into place. An existing directory is updated rather
+/// than replaced, so files the user added next to the note survive.
+fn publish(note: &Note, staging: &Path) -> Result<()> {
+    if !note.dir.exists() {
+        return std::fs::rename(staging, &note.dir)
+            .with_context(|| format!("failed to create {}", note.dir.display()));
+    }
+
+    let note_name = note.file.file_name().unwrap_or_default();
+    let names = note.attachments.iter().map(|a| a.name.as_ref());
+    for name in names.chain([note_name]) {
+        let path = note.dir.join(name);
+        std::fs::rename(staging.join(name), &path)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
+
+    let entries = std::fs::read_dir(&note.dir)
+        .with_context(|| format!("failed to read {}", note.dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed to read {}", note.dir.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_attachment_name(&name) && note.attachments.iter().all(|a| a.name != name) {
+            std::fs::remove_file(entry.path())
+                .with_context(|| format!("failed to remove {}", entry.path().display()))?;
+        }
+    }
     Ok(())
+}
+
+/// True for names this tool generates, such as `img-1.webp`.
+fn is_attachment_name(name: &str) -> bool {
+    let Some((stem, _)) = name.split_once('.') else {
+        return false;
+    };
+    stem.rsplit_once('-').is_some_and(|(prefix, seq)| {
+        ["img", "link-thumb", "video", "video-thumb"].contains(&prefix)
+            && !seq.is_empty()
+            && seq.chars().all(|c| c.is_ascii_digit())
+    })
 }
 
 /// Finds a Markdown file in `dir` that was not imported from `at_uri`, so that
@@ -1058,5 +1110,40 @@ mod tests {
         // A post written by hand has no atproto_uri and is protected too.
         std::fs::write(&first.file, "---\nslug: hello\n---\n").unwrap();
         assert!(write(&first, true).is_err());
+    }
+
+    #[test]
+    fn a_failed_write_leaves_nothing_behind() {
+        let root = tempfile::tempdir().unwrap();
+        // The missing subdirectory makes the second attachment fail.
+        let note = sample_note(
+            root.path(),
+            "at://a/p/1",
+            &["img-1.jpg", "missing/img-2.jpg"],
+        );
+        assert!(write(&note, false).is_err());
+        let year = root.path().join("2026");
+        assert_eq!(std::fs::read_dir(year).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn force_removes_stale_attachments_but_keeps_other_files() {
+        let root = tempfile::tempdir().unwrap();
+        let uri = "at://a/p/1";
+        let old = sample_note(root.path(), uri, &["img-1.jpg", "img-2.jpg"]);
+        write(&old, false).unwrap();
+        std::fs::write(old.dir.join("my-own.jpg"), "mine").unwrap();
+
+        write(&sample_note(root.path(), uri, &["img-1.webp"]), true).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&old.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["hello.md", "img-1.webp", "my-own.jpg"]);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("2026")).unwrap().count(),
+            1
+        );
     }
 }
