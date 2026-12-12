@@ -30,10 +30,13 @@ pub fn to_markdown(text: &str, facets: &[Facet]) -> String {
             continue; // overlaps something already emitted
         }
         out.push_str(&escape(&text[cursor..facet.index.byte_start]));
-        out.push_str(&render_facet(
-            &text[facet.index.byte_start..facet.index.byte_end],
-            facet,
-        ));
+        let rendered = render_facet(&text[facet.index.byte_start..facet.index.byte_end], facet);
+        // "wow!" directly followed by a link would otherwise read as an image.
+        if rendered.starts_with('[') && out.ends_with('!') {
+            out.pop();
+            out.push_str("\\!");
+        }
+        out.push_str(&rendered);
         cursor = facet.index.byte_end;
     }
 
@@ -75,11 +78,13 @@ fn render_facet(slice: &str, facet: &Facet) -> String {
 /// blank line between the brackets breaks the link apart, so a facet spanning
 /// several lines is rendered as one line of link text.
 fn link_text(display: &str) -> String {
-    escape(display).replace(['\r', '\n'], " ")
+    escape(display).replace('\n', " ")
 }
 
-/// Escapes Markdown and HTML metacharacters in third-party text.
+/// Escapes Markdown and HTML metacharacters in third-party text. Carriage
+/// returns count as line endings in CommonMark, so they are normalised first.
 fn escape(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::with_capacity(text.len());
     for (idx, line) in text.split('\n').enumerate() {
         if idx > 0 {
@@ -92,42 +97,60 @@ fn escape(text: &str) -> String {
 
 fn escape_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut rest = line;
+    let content = line.trim_start_matches([' ', '\t']);
+    let mut start = line.len() - content.len();
+    out.push_str(&line[..start]);
 
     // "1." opening a line is an ordered-list marker. Escaping the delimiter
     // keeps the digits readable and stops the line becoming a list item —
     // which matters beyond looks, because a trailing hard-break backslash at
     // the end of a list item renders as a literal backslash.
-    if let Some(digits) = ordered_marker_digits(line) {
-        out.push_str(&line[..digits]);
+    let mut at_line_start = true;
+    if let Some(digits) = ordered_marker_digits(content) {
+        out.push_str(&content[..digits]);
         out.push('\\');
-        rest = &line[digits..];
+        start += digits;
+        at_line_start = false;
     }
 
-    let mut at_line_start = out.is_empty();
-    for ch in rest.chars() {
-        match ch {
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '&' => {
-                out.push('\\');
-                out.push(ch);
-                at_line_start = false;
-            }
-            '#' | '>' | '-' | '+' | '=' | '|' if at_line_start => {
-                out.push('\\');
-                out.push(ch);
-                at_line_start = false;
-            }
-            ' ' | '\t' => {
-                out.push(ch);
-            }
-            _ => {
-                out.push(ch);
-                at_line_start = false;
-            }
+    for (offset, ch) in line[start..].char_indices() {
+        let idx = start + offset;
+        let special = match ch {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '&' => true,
+            '#' | '>' | '-' | '+' | '=' | '|' if at_line_start => true,
+            // bckt enables strikethrough and emoji shortcodes. Bare URLs are
+            // autolinked verbatim, so a backslash there would corrupt them.
+            '~' => !in_bare_url(line, idx),
+            ':' => at_line_start || (opens_shortcode(&line[idx..]) && !in_bare_url(line, idx)),
+            _ => false,
+        };
+        if special {
+            out.push('\\');
         }
+        out.push(ch);
+        at_line_start = false;
     }
 
     out
+}
+
+/// True when the word containing byte `idx` already looks like a URL there.
+fn in_bare_url(line: &str, idx: usize) -> bool {
+    let word = line[..idx]
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    word.contains("://") || word.starts_with("www.")
+}
+
+/// True when `text`, which starts with a colon, opens a `:shortcode:`.
+fn opens_shortcode(text: &str) -> bool {
+    text[1..].split_once(':').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
+    })
 }
 
 /// Length of the digit run opening an ordered-list marker, if the line starts
@@ -155,12 +178,14 @@ pub fn escape_url(url: &str) -> String {
 }
 
 /// Turns single newlines into CommonMark hard breaks, leaving blank lines
-/// (paragraph separators) alone.
+/// (paragraph separators) alone. Indentation is dropped: HTML would collapse
+/// it anyway, and four spaces would open a code block.
 fn hard_breaks(text: &str) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out = String::with_capacity(text.len());
 
     for (idx, line) in lines.iter().enumerate() {
+        let line = line.trim_start_matches([' ', '\t']);
         let is_last = idx + 1 == lines.len();
         out.push_str(line);
         if is_last {
@@ -177,9 +202,26 @@ fn hard_breaks(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bsky::{ByteSlice, Facet, FacetFeature};
+
+    /// Mirrors the options in bckt's `markdown.rs`.
+    pub(crate) fn render_like_bckt(markdown: &str) -> String {
+        let mut options = comrak::Options::default();
+        options.extension.table = true;
+        options.extension.autolink = true;
+        options.extension.tasklist = true;
+        options.extension.strikethrough = true;
+        options.extension.footnotes = true;
+        options.extension.alerts = true;
+        options.extension.shortcodes = true;
+        options.render.github_pre_lang = true;
+        options.render.r#unsafe = true;
+        options.render.figure_with_caption = true;
+        options.render.width = 0;
+        comrak::markdown_to_html(markdown, &options)
+    }
 
     fn link_facet(start: usize, end: usize, uri: &str) -> Facet {
         Facet {
@@ -345,7 +387,7 @@ mod tests {
     fn an_all_whitespace_facet_is_not_turned_into_a_link() {
         let text = "a \n b";
         let facets = vec![link_facet(1, 4, "https://example.com")];
-        assert_eq!(to_markdown(text, &facets), "a \\\n b");
+        assert_eq!(to_markdown(text, &facets), "a \\\nb");
     }
 
     #[test]
@@ -353,5 +395,34 @@ mod tests {
         let text = "x";
         let facets = vec![link_facet(0, 1, "https://e.com/a(b)")];
         assert_eq!(to_markdown(text, &facets), "[x](https://e.com/a%28b%29)");
+    }
+
+    #[test]
+    fn post_text_renders_literally() {
+        for (text, expected) in [
+            ("~~gone~~ ~a~", "<p>~~gone~~ ~a~</p>\n"),
+            ("~~~\ncode", "<p>~~~<br />\ncode</p>\n"),
+            ("I :heart: this", "<p>I :heart: this</p>\n"),
+            ("a\n\n    b *c*", "<p>a</p>\n<p>b *c*</p>\n"),
+            ("\tb", "<p>b</p>\n"),
+            ("  1. item\nb", "<p>1. item<br />\nb</p>\n"),
+            ("a\r# b", "<p>a<br />\n# b</p>\n"),
+            (
+                "a | b\n:-- | --:\nc | d",
+                "<p>a | b<br />\n:-- | --:<br />\nc | d</p>\n",
+            ),
+            (
+                "https://e.com/~user",
+                "<p><a href=\"https://e.com/~user\">https://e.com/~user</a></p>\n",
+            ),
+        ] {
+            assert_eq!(render_like_bckt(&to_markdown(text, &[])), expected);
+        }
+    }
+
+    #[test]
+    fn an_exclamation_mark_before_a_link_does_not_make_an_image() {
+        let html = render_like_bckt(&to_markdown("wow!x", &[link_facet(4, 5, "https://e.com")]));
+        assert_eq!(html, "<p>wow!<a href=\"https://e.com\">x</a></p>\n");
     }
 }

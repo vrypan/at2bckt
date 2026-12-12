@@ -21,5 +21,7 @@ time = { version = "0.3", features = ["parsing", "formatting", "macros"] }
 ureq = { version = "3.3", features = ["json"] }
 
 [dev-dependencies]
+# Same version bckt renders with, so tests can check the resulting HTML.
+comrak = { version = "0.52", default-features = false, features = ["shortcodes"] }
 serde_yaml = "0.9"
 tempfile = "3.12"
