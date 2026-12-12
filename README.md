@@ -184,7 +184,8 @@ accounts that have disabled logged-out visibility cannot be fetched; use
 transcoded HLS segments, so the original upload is fetched with
 `com.atproto.sync.getBlob` from the PDS named in the author's DID document
 (resolved through `plc.directory` for `did:plc:`, or `/.well-known/did.json` for
-`did:web:`). There is no size limit: a video is downloaded whole, however large.
+`did:web:`). There is no size limit: a video is downloaded whole, however large,
+as long as it arrives within 30 minutes.
 If the author's repository has moved or the blob is gone, the import fails
 rather than silently keeping only the poster frame.
 

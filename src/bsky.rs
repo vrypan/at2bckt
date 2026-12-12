@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
@@ -16,6 +18,13 @@ const PLC_DIRECTORY: &str = "https://plc.directory";
 /// the limit is raised out of the way rather than removed.
 const MAX_BLOB_BYTES: u64 = u64::MAX;
 
+/// How long a server may take to accept a connection or start responding.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Upper bound for one download. Generous, because videos have no size limit,
+/// but it keeps a connection that stalls halfway from hanging forever.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 pub struct Client {
     appview: String,
     agent: ureq::Agent,
@@ -23,10 +32,18 @@ pub struct Client {
 
 impl Client {
     pub fn new(appview: Option<String>) -> Self {
+        Self::with_timeouts(appview, RESPONSE_TIMEOUT, BODY_TIMEOUT)
+    }
+
+    fn with_timeouts(appview: Option<String>, response: Duration, body: Duration) -> Self {
         // Non-2xx responses are handled inline so the XRPC error body can be
         // surfaced; ureq would otherwise collapse them to "http status: 400".
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .timeout_resolve(Some(response))
+            .timeout_connect(Some(response))
+            .timeout_recv_response(Some(response))
+            .timeout_recv_body(Some(body))
             .build()
             .new_agent();
 
@@ -496,5 +513,31 @@ mod tests {
         assert_eq!(record.text, "hi");
         assert!(record.facets.is_empty());
         assert!(record.created_at.is_none());
+    }
+
+    #[test]
+    fn stalled_servers_time_out() {
+        use std::io::{Read, Write};
+
+        // One server never answers; the other stops halfway through the body.
+        for reply in ["", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 1024]);
+                stream.write_all(reply.as_bytes()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+            });
+
+            let short = Duration::from_millis(200);
+            let started = std::time::Instant::now();
+            let client = Client::with_timeouts(None, short, short);
+            assert!(client.fetch_blob(&url).is_err());
+            assert!(started.elapsed() < Duration::from_secs(5));
+            drop(done);
+            server.join().unwrap();
+        }
     }
 }
