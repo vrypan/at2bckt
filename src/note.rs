@@ -159,11 +159,19 @@ pub fn build(
 }
 
 pub fn write(note: &Note, force: bool) -> Result<()> {
-    if note.dir.exists() && !force {
-        bail!(
-            "destination '{}' already exists (pass --force to overwrite)",
-            note.dir.display()
-        );
+    if note.dir.exists() {
+        if let Some(other) = find_other_post(&note.dir, &note.at_uri)? {
+            bail!(
+                "'{}' belongs to a different post (pass --slug to choose another name)",
+                other.display()
+            );
+        }
+        if !force {
+            bail!(
+                "destination '{}' already exists (pass --force to overwrite)",
+                note.dir.display()
+            );
+        }
     }
     std::fs::create_dir_all(&note.dir)
         .with_context(|| format!("failed to create {}", note.dir.display()))?;
@@ -178,6 +186,37 @@ pub fn write(note: &Note, force: bool) -> Result<()> {
         .with_context(|| format!("failed to write {}", note.file.display()))?;
 
     Ok(())
+}
+
+/// Finds a Markdown file in `dir` that was not imported from `at_uri`, so that
+/// `--force` only ever replaces an earlier import of the same post.
+fn find_other_post(dir: &Path, at_uri: &str) -> Result<Option<PathBuf>> {
+    let entries =
+        std::fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))?;
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("failed to read {}", dir.display()))?
+            .path();
+        if path.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        let contents = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if recorded_uri(&contents) != Some(at_uri) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// The `atproto_uri` in a post's front matter, if it has one.
+fn recorded_uri(contents: &str) -> Option<&str> {
+    contents
+        .lines()
+        .skip(1)
+        .take_while(|line| line.trim_end() != "---")
+        .find_map(|line| line.strip_prefix("atproto_uri:"))
+        .map(|value| value.trim().trim_matches(['"', '\'']))
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -977,5 +1016,47 @@ mod tests {
         assert_eq!(resolve_slug(None, "Νέα έκδοση v2", "3k2abc"), "3k2abc");
         assert_eq!(resolve_slug(None, "日本語", "3k2abc"), "3k2abc");
         assert_eq!(resolve_slug(None, "Café au lait", "3k2abc"), "caf-au-lait");
+    }
+
+    fn sample_note(root: &Path, at_uri: &str, attachments: &[&str]) -> Note {
+        let dir = root.join("2026/260101-hello");
+        Note {
+            file: dir.join("hello.md"),
+            dir,
+            contents: format!("---\nslug: hello\natproto_uri: \"{at_uri}\"\n---\n\nhi\n"),
+            attachments: attachments
+                .iter()
+                .map(|name| Attachment {
+                    name: name.to_string(),
+                    bytes: b"new".to_vec(),
+                })
+                .collect(),
+            at_uri: at_uri.to_string(),
+        }
+    }
+
+    #[test]
+    fn force_replaces_only_the_same_post() {
+        let root = tempfile::tempdir().unwrap();
+        let first = sample_note(root.path(), "at://a/app.bsky.feed.post/1", &[]);
+        write(&first, false).unwrap();
+
+        let err = write(&first, false).unwrap_err().to_string();
+        assert!(err.contains("--force"), "{err}");
+        write(&first, true).unwrap();
+
+        let second = sample_note(root.path(), "at://a/app.bsky.feed.post/2", &[]);
+        for force in [false, true] {
+            let err = write(&second, force).unwrap_err().to_string();
+            assert!(err.contains("--slug"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&first.file).unwrap(),
+            first.contents
+        );
+
+        // A post written by hand has no atproto_uri and is protected too.
+        std::fs::write(&first.file, "---\nslug: hello\n---\n").unwrap();
+        assert!(write(&first, true).is_err());
     }
 }

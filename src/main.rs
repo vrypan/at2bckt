@@ -33,7 +33,7 @@ struct Cli {
     /// Show what would be written without downloading or writing anything
     #[arg(long)]
     dry_run: bool,
-    /// Overwrite the destination directory if it already exists
+    /// Overwrite an earlier import of the same post
     #[arg(long)]
     force: bool,
     /// Alternative AppView host

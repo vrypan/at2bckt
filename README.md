@@ -42,7 +42,7 @@ Options:
       --type <TYPE>          Post type stored as `type` in front matter [default: note]
       --posts-dir <DIR>      Destination posts directory (defaults to <project>/posts)
       --dry-run              Show what would be written without downloading or writing
-      --force                Overwrite the destination directory if it already exists
+      --force                Overwrite an earlier import of the same post
       --appview <URL>        Alternative AppView host
 ```
 
