@@ -7,7 +7,7 @@ use bckt::post::{
 use time::OffsetDateTime;
 
 use crate::bsky::{Client, Embed, ExternalView, FacetFeature, PostView};
-use crate::markdown::to_markdown;
+use crate::markdown::{safe_url, to_markdown};
 use crate::uri::PostRef;
 
 /// Words of post text used to derive a slug when none is supplied.
@@ -305,7 +305,10 @@ fn assemble_body(text: &str, external: Option<&ExternalView>) -> String {
         if !body.is_empty() {
             body.push('\n');
         }
-        body.push_str(&format!("[{}]({})\n", escape_alt(&title), external.uri));
+        match safe_url(&external.uri) {
+            Some(target) => body.push_str(&format!("[{}]({})\n", escape_alt(&title), target)),
+            None => body.push_str(&format!("{}\n", escape_alt(&title))),
+        }
         if !external.description.trim().is_empty() {
             body.push_str(&format!("\n{}\n", escape_alt(external.description.trim())));
         }
@@ -317,7 +320,10 @@ fn assemble_body(text: &str, external: Option<&ExternalView>) -> String {
 /// Removes a Markdown link to `uri` sitting at the very end of `text`, along
 /// with the whitespace and hard-break marker leading up to it.
 fn strip_trailing_link(text: &str, uri: &str) -> String {
-    let closing = format!("]({})", crate::markdown::escape_url(uri));
+    let Some(target) = safe_url(uri) else {
+        return text.to_string();
+    };
+    let closing = format!("]({target})");
     let trimmed = text.trim_end();
     if !trimmed.ends_with(&closing) {
         return text.to_string();
@@ -930,5 +936,29 @@ mod tests {
         assert_eq!(parsed["date"], "2026-01-01T00:00:00Z");
         assert!(parsed.get("title").is_none(), "{yaml}");
         assert!(parsed.get("language").is_none(), "{yaml}");
+    }
+
+    fn card_html(uri: &str, title: &str, description: &str) -> String {
+        let external = ExternalView {
+            uri: uri.to_string(),
+            title: title.to_string(),
+            description: description.to_string(),
+            thumb: None,
+        };
+        crate::markdown::tests::render_like_bckt(&assemble_body("", Some(&external)))
+    }
+
+    #[test]
+    fn hostile_card_urls_stay_inert() {
+        let html = card_html("https://e.com/x)<script>alert(1)</script>", "T", "");
+        assert!(!html.contains("<script"), "{html}");
+        assert_eq!(card_html("javascript:alert(1)", "T", ""), "<p>T</p>\n");
+    }
+
+    #[test]
+    fn trailing_card_link_is_removed_when_its_url_needs_encoding() {
+        let uri = "https://en.wikipedia.org/wiki/Foo_(bar)";
+        let text = format!("read {}", crate::markdown::link("wiki", uri));
+        assert_eq!(strip_trailing_link(&text, uri), "read");
     }
 }

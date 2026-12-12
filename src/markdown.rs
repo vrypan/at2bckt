@@ -57,15 +57,9 @@ fn render_facet(slice: &str, facet: &Facet) -> String {
     let trail = &slice[lead.len() + display.len()..];
 
     let linked = match facet.primary_feature() {
-        Some(FacetFeature::Link { uri }) => {
-            format!("[{}]({})", link_text(display), escape_url(uri))
-        }
+        Some(FacetFeature::Link { uri }) => link(display, uri),
         Some(FacetFeature::Mention { did }) => {
-            format!(
-                "[{}](https://bsky.app/profile/{})",
-                link_text(display),
-                escape_url(did)
-            )
+            link(display, &format!("https://bsky.app/profile/{did}"))
         }
         // Hashtags are lifted into front matter tags; the text stays literal.
         Some(FacetFeature::Tag { .. }) | Some(FacetFeature::Unknown) | None => escape(display),
@@ -74,10 +68,19 @@ fn render_facet(slice: &str, facet: &Facet) -> String {
     format!("{}{}{}", escape(lead), linked, escape(trail))
 }
 
+/// Renders a Markdown link, or just the escaped text when the target is not a
+/// web URL that is safe to publish.
+pub fn link(display: &str, url: &str) -> String {
+    match safe_url(url) {
+        Some(target) => format!("[{}]({})", link_text(display), target),
+        None => link_text(display),
+    }
+}
+
 /// Escapes link text, flattening any newline left inside it. A hard break or
 /// blank line between the brackets breaks the link apart, so a facet spanning
 /// several lines is rendered as one line of link text.
-fn link_text(display: &str) -> String {
+pub fn link_text(display: &str) -> String {
     escape(display).replace('\n', " ")
 }
 
@@ -172,9 +175,27 @@ fn ordered_marker_digits(line: &str) -> Option<usize> {
     }
 }
 
-/// Parentheses would terminate a Markdown link target early.
-pub fn escape_url(url: &str) -> String {
-    url.replace('(', "%28").replace(')', "%29")
+/// Makes a third-party URL safe to use as a Markdown link target. Only web
+/// URLs are accepted, which rules out `javascript:` and the like, and every
+/// character that could end the target early is percent-encoded.
+pub fn safe_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (scheme, _) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+
+    let mut out = String::with_capacity(url.len());
+    for ch in url.chars() {
+        if ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '(' | ')' | '\\') {
+            for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
 }
 
 /// Turns single newlines into CommonMark hard breaks, leaving blank lines
@@ -395,6 +416,28 @@ pub(crate) mod tests {
         let text = "x";
         let facets = vec![link_facet(0, 1, "https://e.com/a(b)")];
         assert_eq!(to_markdown(text, &facets), "[x](https://e.com/a%28b%29)");
+    }
+
+    fn link_html(uri: &str) -> String {
+        render_like_bckt(&to_markdown("x", &[link_facet(0, 1, uri)]))
+    }
+
+    #[test]
+    fn hostile_link_targets_stay_inert() {
+        for uri in [
+            "https://e.com/x)<script>alert(1)</script>",
+            "https://e.com/a <script>alert(1)</script>",
+            "https://e.com/a\n\n<script>alert(1)</script>",
+            "https://e.com/\\",
+        ] {
+            let html = link_html(uri);
+            assert!(html.starts_with("<p><a href=\"https://e.com/"), "{html}");
+            assert!(html.ends_with("\">x</a></p>\n"), "{html}");
+            assert!(!html.contains("<script"), "{html}");
+        }
+        for uri in ["javascript:alert(1)", "JavaScript://%0aalert(1)", "data:x"] {
+            assert_eq!(link_html(uri), "<p>x</p>\n");
+        }
     }
 
     #[test]
