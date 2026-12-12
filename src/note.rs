@@ -124,14 +124,20 @@ pub fn build(
 
     let mut front = FrontMatter::new(slug, format_rfc3339(&date));
     front.post_type = non_empty(&options.post_type);
-    front.tags = merge_tags(view, &options.extra_tags);
-    front.language = view.record.langs.first().cloned();
+    front.language = view
+        .record
+        .langs
+        .first()
+        .filter(|lang| is_language_tag(lang))
+        .cloned();
     front.attached = names;
 
+    let tags = merge_tags(view, &options.extra_tags);
     let at_uri = view.uri.clone();
     let front_matter = with_extra(
         &front.render(),
         &Extra {
+            tags: &tags,
             at_uri: &at_uri,
             did: &post_ref.authority,
             rkey: &post_ref.rkey,
@@ -355,6 +361,11 @@ fn escape_alt(text: &str) -> String {
         .replace('\n', " ")
 }
 
+/// bckt writes `language` unquoted, so only plain BCP 47 shaped values pass.
+fn is_language_tag(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 fn merge_tags(view: &PostView, extra: &[String]) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     for facet in &view.record.facets {
@@ -417,6 +428,9 @@ fn slug_from_text(text: &str) -> String {
 
 /// Front matter keys bckt's own `FrontMatter` does not know about.
 struct Extra<'a> {
+    /// Emitted here rather than through bckt's `FrontMatter`, which joins tags
+    /// with commas and does not quote them.
+    tags: &'a [String],
     at_uri: &'a str,
     did: &'a str,
     rkey: &'a str,
@@ -448,6 +462,7 @@ fn push_list(out: &mut String, key: &str, values: &[String]) {
 /// error, not a blank.
 fn with_extra(rendered: &str, extra: &Extra<'_>) -> String {
     let mut lines = String::new();
+    push_list(&mut lines, "tags", extra.tags);
     lines.push_str(&format!("atproto_did: \"{}\"\n", yaml_escape(extra.did)));
     lines.push_str(&format!("atproto_rkey: \"{}\"\n", yaml_escape(extra.rkey)));
     lines.push_str(&format!("atproto_uri: \"{}\"\n", yaml_escape(extra.at_uri)));
@@ -474,13 +489,22 @@ fn with_extra(rendered: &str, extra: &Extra<'_>) -> String {
 
 /// Escapes for a double-quoted YAML scalar. Alt text is user-written and
 /// routinely spans lines, which a literal newline inside the quotes would not
-/// survive.
+/// survive; other control characters are not allowed in YAML at all.
 fn yaml_escape(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\r', "\\r")
-        .replace('\n', "\\n")
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn extension(url: &str, content_type: Option<&str>, kind: MediaKind) -> String {
@@ -520,6 +544,7 @@ mod tests {
 
     fn sample_extra() -> Extra<'static> {
         Extra {
+            tags: &[],
             at_uri: "at://did:plc:abc/app.bsky.feed.post/3k2",
             did: "did:plc:abc",
             rkey: "3k2",
@@ -852,5 +877,58 @@ mod tests {
         let body = assemble_body("", Some(&external));
         assert!(body.contains(r"\]"), "{body}");
         assert!(body.ends_with("(https://example.com)\n"), "{body}");
+    }
+
+    #[test]
+    fn hostile_tags_and_languages_cannot_alter_the_front_matter() {
+        let tags = [
+            "a: b",
+            "[x",
+            "@foo",
+            "C, D",
+            "a #b",
+            "2026",
+            "x\ndate: \"1999\"",
+        ];
+        let facets: Vec<_> = tags
+            .iter()
+            .map(|tag| {
+                serde_json::json!({
+                    "index": {"byteStart": 0, "byteEnd": 1},
+                    "features": [{"$type": "app.bsky.richtext.facet#tag", "tag": tag}]
+                })
+            })
+            .collect();
+        let view: PostView = serde_json::from_value(serde_json::json!({
+            "uri": "at://did:plc:abc/app.bsky.feed.post/3k2",
+            "author": {"handle": "alice.example"},
+            "record": {
+                "text": "hello",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "langs": ["en\ntitle: injected"],
+                "facets": facets
+            }
+        }))
+        .unwrap();
+        let post_ref = PostRef {
+            authority: "did:plc:abc".to_string(),
+            rkey: "3k2".to_string(),
+        };
+        let options = Options {
+            slug: None,
+            post_type: "note".to_string(),
+            extra_tags: Vec::new(),
+            posts_root: PathBuf::from("posts"),
+            skip_attachments: true,
+        };
+
+        // No media, so nothing is fetched.
+        let note = build(&Client::new(None), &post_ref, &view, &options).unwrap();
+        let yaml = note.contents.split("---\n").nth(1).unwrap();
+        let parsed: serde_json::Value = serde_yaml::from_str(yaml).expect("front matter is YAML");
+        assert_eq!(parsed["tags"], serde_json::json!(tags));
+        assert_eq!(parsed["date"], "2026-01-01T00:00:00Z");
+        assert!(parsed.get("title").is_none(), "{yaml}");
+        assert!(parsed.get("language").is_none(), "{yaml}");
     }
 }
