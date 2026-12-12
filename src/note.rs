@@ -7,7 +7,7 @@ use bckt::post::{
 use time::OffsetDateTime;
 
 use crate::bsky::{Client, Embed, ExternalView, FacetFeature, PostView};
-use crate::markdown::{safe_url, to_markdown};
+use crate::markdown::{link, link_text, safe_url, to_markdown};
 use crate::uri::PostRef;
 
 /// Words of post text used to derive a slug when none is supplied.
@@ -305,12 +305,9 @@ fn assemble_body(text: &str, external: Option<&ExternalView>) -> String {
         if !body.is_empty() {
             body.push('\n');
         }
-        match safe_url(&external.uri) {
-            Some(target) => body.push_str(&format!("[{}]({})\n", escape_alt(&title), target)),
-            None => body.push_str(&format!("{}\n", escape_alt(&title))),
-        }
+        body.push_str(&format!("{}\n", link(title.trim(), &external.uri)));
         if !external.description.trim().is_empty() {
-            body.push_str(&format!("\n{}\n", escape_alt(external.description.trim())));
+            body.push_str(&format!("\n{}\n", link_text(external.description.trim())));
         }
     }
 
@@ -355,16 +352,6 @@ fn unescaped_bracket_before(text: &str, end: usize) -> Option<usize> {
         }
     }
     None
-}
-
-/// Alt text and card copy land inside Markdown constructs, so the characters
-/// that would break out of them are escaped.
-fn escape_alt(text: &str) -> String {
-    text.replace('\\', r"\\")
-        .replace('[', r"\[")
-        .replace(']', r"\]")
-        .replace('<', r"\<")
-        .replace('\n', " ")
 }
 
 /// bckt writes `language` unquoted, so only plain BCP 47 shaped values pass.
@@ -956,9 +943,21 @@ mod tests {
     }
 
     #[test]
+    fn card_copy_renders_literally() {
+        assert_eq!(
+            card_html("https://e.com", "*x* `a", "# d *b* ~~c~~"),
+            "<p><a href=\"https://e.com\">*x* `a</a></p>\n<p># d *b* ~~c~~</p>\n"
+        );
+        assert_eq!(
+            card_html("https://e.com", "T", "1. foo\n\n- bar"),
+            "<p><a href=\"https://e.com\">T</a></p>\n<p>1. foo  - bar</p>\n"
+        );
+    }
+
+    #[test]
     fn trailing_card_link_is_removed_when_its_url_needs_encoding() {
         let uri = "https://en.wikipedia.org/wiki/Foo_(bar)";
-        let text = format!("read {}", crate::markdown::link("wiki", uri));
+        let text = format!("read {}", link("wiki", uri));
         assert_eq!(strip_trailing_link(&text, uri), "read");
     }
 }
