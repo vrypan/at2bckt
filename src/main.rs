@@ -82,6 +82,10 @@ fn run() -> Result<()> {
 
     let note = note::build(&client, &resolved, &view, &options)?;
 
+    for warning in &note.warnings {
+        eprintln!("Warning: {warning}");
+    }
+
     if cli.dry_run {
         println!("Would create {}", note.file.display());
         for attachment in &note.attachments {

@@ -368,6 +368,9 @@ pub enum Embed {
     External { external: ExternalView },
     #[serde(rename = "app.bsky.embed.recordWithMedia#view")]
     RecordWithMedia { media: Box<Embed> },
+    /// A quoted post. Deliberately not followed.
+    #[serde(rename = "app.bsky.embed.record#view")]
+    Record {},
     #[serde(other)]
     Other,
 }
@@ -490,10 +493,15 @@ mod tests {
 
     #[test]
     fn unknown_embeds_do_not_fail_parsing() {
-        let json = r#"{"$type": "app.bsky.embed.record#view", "record": {}}"#;
+        let json = r#"{"$type": "app.bsky.embed.somethingNew#view", "x": {}}"#;
         assert!(matches!(
             serde_json::from_str::<Embed>(json).unwrap(),
             Embed::Other
+        ));
+        let json = r#"{"$type": "app.bsky.embed.record#view", "record": {}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Embed>(json).unwrap(),
+            Embed::Record {}
         ));
     }
 

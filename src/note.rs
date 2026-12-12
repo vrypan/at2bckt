@@ -34,6 +34,8 @@ pub struct Note {
     pub contents: String,
     pub attachments: Vec<Attachment>,
     pub at_uri: String,
+    /// Parts of the post that could not be carried over.
+    pub warnings: Vec<String>,
 }
 
 pub fn build(
@@ -42,7 +44,15 @@ pub fn build(
     view: &PostView,
     options: &Options,
 ) -> Result<Note> {
-    let date = post_date(view);
+    let mut warnings = Vec::new();
+    let date = post_date(view).unwrap_or_else(|| {
+        warnings.push("the post has no valid creation date; using the current time".to_string());
+        OffsetDateTime::now_utc()
+    });
+    if has_unknown_embed(view.embed.as_ref()) {
+        warnings
+            .push("the post has an embed of an unsupported type, which was skipped".to_string());
+    }
     let mut body_text = to_markdown(&view.record.text, &view.record.facets);
 
     // A post with a link card usually carries the same URL in its text, where
@@ -155,6 +165,7 @@ pub fn build(
         contents,
         attachments,
         at_uri,
+        warnings,
     })
 }
 
@@ -353,7 +364,7 @@ fn collect_from_embed(
             }
         }
         Some(Embed::RecordWithMedia { media }) => collect_from_embed(Some(media), video, items),
-        Some(Embed::Other) | None => {}
+        Some(Embed::Record {}) | Some(Embed::Other) | None => {}
     }
 }
 
@@ -362,6 +373,14 @@ fn has_video(embed: Option<&Embed>) -> bool {
     match embed {
         Some(Embed::Video { cid, .. }) => cid.is_some(),
         Some(Embed::RecordWithMedia { media }) => has_video(Some(media)),
+        _ => false,
+    }
+}
+
+fn has_unknown_embed(embed: Option<&Embed>) -> bool {
+    match embed {
+        Some(Embed::Other) => true,
+        Some(Embed::RecordWithMedia { media }) => has_unknown_embed(Some(media)),
         _ => false,
     }
 }
@@ -469,12 +488,8 @@ fn merge_tags(view: &PostView, extra: &[String]) -> Vec<String> {
     tags
 }
 
-fn post_date(view: &PostView) -> OffsetDateTime {
-    view.record
-        .created_at
-        .as_deref()
-        .and_then(parse_datetime)
-        .unwrap_or_else(OffsetDateTime::now_utc)
+fn post_date(view: &PostView) -> Option<OffsetDateTime> {
+    view.record.created_at.as_deref().and_then(parse_datetime)
 }
 
 fn resolve_slug(explicit: Option<&str>, text: &str, rkey: &str) -> String {
@@ -1084,6 +1099,7 @@ mod tests {
                 })
                 .collect(),
             at_uri: at_uri.to_string(),
+            warnings: Vec::new(),
         }
     }
 
@@ -1145,5 +1161,37 @@ mod tests {
             std::fs::read_dir(root.path().join("2026")).unwrap().count(),
             1
         );
+    }
+
+    #[test]
+    fn losses_are_reported_as_warnings() {
+        let warnings = |created_at: &str, embed: &str| {
+            let view: PostView = serde_json::from_value(serde_json::json!({
+                "uri": "at://did:plc:abc/app.bsky.feed.post/3k2",
+                "author": {"handle": "alice.example"},
+                "record": {"text": "hello", "createdAt": created_at},
+                "embed": {"$type": embed, "record": {}}
+            }))
+            .unwrap();
+            let post_ref = PostRef {
+                authority: "did:plc:abc".to_string(),
+                rkey: "3k2".to_string(),
+            };
+            let options = Options {
+                slug: None,
+                post_type: "note".to_string(),
+                extra_tags: Vec::new(),
+                posts_root: PathBuf::from("posts"),
+                skip_attachments: true,
+            };
+            build(&Client::new(None), &post_ref, &view, &options)
+                .unwrap()
+                .warnings
+                .len()
+        };
+        let (date, quote) = ("2026-01-01T00:00:00Z", "app.bsky.embed.record#view");
+        assert_eq!(warnings(date, quote), 0);
+        assert_eq!(warnings("garbage", quote), 1);
+        assert_eq!(warnings(date, "app.bsky.embed.somethingNew#view"), 1);
     }
 }
