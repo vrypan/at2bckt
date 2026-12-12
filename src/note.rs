@@ -409,7 +409,17 @@ fn slug_from_text(text: &str) -> String {
         .take(SLUG_WORDS)
         .collect();
 
-    let slug = slugify(&words.join(" "));
+    let joined = words.join(" ");
+
+    // bckt slugs are ASCII only. When most of the text would be dropped, as in
+    // "Νέα έκδοση v2", what is left says little and collides easily.
+    let letters = joined.chars().filter(|c| c.is_alphanumeric()).count();
+    let kept = joined.chars().filter(char::is_ascii_alphanumeric).count();
+    if kept * 2 < letters {
+        return String::new();
+    }
+
+    let slug = slugify(&joined);
     if slug.len() <= SLUG_MAX_LEN {
         return slug;
     }
@@ -960,5 +970,12 @@ mod tests {
         let uri = "https://en.wikipedia.org/wiki/Foo_(bar)";
         let text = format!("read {}", link("wiki", uri));
         assert_eq!(strip_trailing_link(&text, uri), "read");
+    }
+
+    #[test]
+    fn slug_falls_back_to_rkey_when_little_of_the_text_survives() {
+        assert_eq!(resolve_slug(None, "Νέα έκδοση v2", "3k2abc"), "3k2abc");
+        assert_eq!(resolve_slug(None, "日本語", "3k2abc"), "3k2abc");
+        assert_eq!(resolve_slug(None, "Café au lait", "3k2abc"), "caf-au-lait");
     }
 }

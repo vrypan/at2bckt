@@ -166,7 +166,8 @@ It goes to `og_image`, which is both the post's natural preview image and, as
 above, the player's poster.
 
 The slug is derived from the post's leading words, falling back to the record
-key for posts with no text (an image on its own). Override it with `--slug`.
+key for posts with no text (an image on its own) or whose text is mostly
+non-Latin, since bckt slugs are ASCII only. Override it with `--slug`.
 
 ## Scope
 
