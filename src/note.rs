@@ -7,7 +7,7 @@ use bckt::post::{
 use time::OffsetDateTime;
 
 use crate::bsky::{Client, Embed, ExternalView, FacetFeature, PostView};
-use crate::markdown::{link, link_text, safe_url, to_markdown};
+use crate::markdown::{escape_with_urls, link, safe_url, to_markdown};
 use crate::uri::PostRef;
 
 /// Words of post text used to derive a slug when none is supplied.
@@ -297,6 +297,7 @@ fn assemble_body(text: &str, external: Option<&ExternalView>) -> String {
     }
 
     if let Some(external) = external {
+        let description = escape_with_urls(external.description.trim()).replace('\n', " ");
         let title = if external.title.trim().is_empty() {
             external.uri.clone()
         } else {
@@ -306,8 +307,8 @@ fn assemble_body(text: &str, external: Option<&ExternalView>) -> String {
             body.push('\n');
         }
         body.push_str(&format!("{}\n", link(title.trim(), &external.uri)));
-        if !external.description.trim().is_empty() {
-            body.push_str(&format!("\n{}\n", link_text(external.description.trim())));
+        if !description.is_empty() {
+            body.push_str(&format!("\n{description}\n"));
         }
     }
 

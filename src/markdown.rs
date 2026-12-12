@@ -29,19 +29,89 @@ pub fn to_markdown(text: &str, facets: &[Facet]) -> String {
         if facet.index.byte_start < cursor {
             continue; // overlaps something already emitted
         }
-        out.push_str(&escape(&text[cursor..facet.index.byte_start]));
+        out.push_str(&escape_with_urls(&text[cursor..facet.index.byte_start]));
         let rendered = render_facet(&text[facet.index.byte_start..facet.index.byte_end], facet);
-        // "wow!" directly followed by a link would otherwise read as an image.
-        if rendered.starts_with('[') && out.ends_with('!') {
-            out.pop();
-            out.push_str("\\!");
-        }
-        out.push_str(&rendered);
+        push_inline(&mut out, &rendered);
         cursor = facet.index.byte_end;
     }
 
-    out.push_str(&escape(&text[cursor..]));
+    push_inline(&mut out, &escape_with_urls(&text[cursor..]));
     hard_breaks(&out)
+}
+
+/// Appends `rendered`, keeping a preceding "!" from turning a link it opens
+/// with into an image.
+fn push_inline(out: &mut String, rendered: &str) {
+    if rendered.starts_with('[') && out.ends_with('!') {
+        out.pop();
+        out.push_str("\\!");
+    }
+    out.push_str(rendered);
+}
+
+/// Escapes text that may contain URLs no facet describes. bckt autolinks those
+/// verbatim, so a backslash inside one would end up in its target. A URL that
+/// needs escaping becomes an explicit link instead.
+pub fn escape_with_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut plain_from = 0;
+    let mut cursor = 0;
+
+    while let Some((start, end)) = next_bare_url(text, cursor) {
+        cursor = end;
+        let url = &text[start..end];
+        if escape(url) == url {
+            continue; // autolinks correctly as it is
+        }
+        out.push_str(&escape(&text[plain_from..start]));
+        let rendered = if url.starts_with("www.") {
+            link(url, &format!("http://{url}"))
+        } else {
+            link(url, url)
+        };
+        push_inline(&mut out, &rendered);
+        plain_from = end;
+    }
+
+    out.push_str(&escape(&text[plain_from..]));
+    out
+}
+
+/// Byte range of the next bare URL at or after `from`, without the punctuation
+/// that closes the sentence around it.
+fn next_bare_url(text: &str, from: usize) -> Option<(usize, usize)> {
+    for (offset, _) in text[from..].char_indices() {
+        let start = from + offset;
+        let rest = &text[start..];
+        let Some(prefix) = ["https://", "http://", "www."]
+            .into_iter()
+            .find(|prefix| rest.starts_with(prefix))
+        else {
+            continue;
+        };
+        if text[..start].ends_with(|c: char| c.is_alphanumeric() || c == '/') {
+            continue;
+        }
+
+        let len = rest
+            .find(|c: char| c.is_whitespace() || c == '<')
+            .unwrap_or(rest.len());
+        let mut url = &rest[..len];
+        while let Some(last) = url.chars().next_back() {
+            let closes_sentence = match last {
+                ')' => url.matches(')').count() > url.matches('(').count(),
+                _ => ".,:;!?\"'*_~]".contains(last),
+            };
+            if !closes_sentence {
+                break;
+            }
+            url = &url[..url.len() - last.len_utf8()];
+        }
+        if url.len() > prefix.len() {
+            return Some((start, start + url.len()));
+        }
+    }
+    None
 }
 
 fn render_facet(slice: &str, facet: &Facet) -> String {
@@ -80,7 +150,7 @@ pub fn link(display: &str, url: &str) -> String {
 /// Escapes link text, flattening any newline left inside it. A hard break or
 /// blank line between the brackets breaks the link apart, so a facet spanning
 /// several lines is rendered as one line of link text.
-pub fn link_text(display: &str) -> String {
+fn link_text(display: &str) -> String {
     escape(display).replace('\n', " ")
 }
 
@@ -121,10 +191,9 @@ fn escape_line(line: &str) -> String {
         let special = match ch {
             '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '&' => true,
             '#' | '>' | '-' | '+' | '=' | '|' if at_line_start => true,
-            // bckt enables strikethrough and emoji shortcodes. Bare URLs are
-            // autolinked verbatim, so a backslash there would corrupt them.
-            '~' => !in_bare_url(line, idx),
-            ':' => at_line_start || (opens_shortcode(&line[idx..]) && !in_bare_url(line, idx)),
+            // bckt enables strikethrough and emoji shortcodes.
+            '~' => true,
+            ':' => at_line_start || opens_shortcode(&line[idx..]),
             _ => false,
         };
         if special {
@@ -135,15 +204,6 @@ fn escape_line(line: &str) -> String {
     }
 
     out
-}
-
-/// True when the word containing byte `idx` already looks like a URL there.
-fn in_bare_url(line: &str, idx: usize) -> bool {
-    let word = line[..idx]
-        .rsplit(char::is_whitespace)
-        .next()
-        .unwrap_or_default();
-    word.contains("://") || word.starts_with("www.")
 }
 
 /// True when `text`, which starts with a colon, opens a `:shortcode:`.
@@ -467,5 +527,55 @@ pub(crate) mod tests {
     fn an_exclamation_mark_before_a_link_does_not_make_an_image() {
         let html = render_like_bckt(&to_markdown("wow!x", &[link_facet(4, 5, "https://e.com")]));
         assert_eq!(html, "<p>wow!<a href=\"https://e.com\">x</a></p>\n");
+    }
+
+    #[test]
+    fn bare_urls_keep_their_target() {
+        for (text, before, url, after) in [
+            ("https://e.com/a_b", "", "https://e.com/a_b", ""),
+            (
+                "see https://e.com/~u/:x:/y.",
+                "see ",
+                "https://e.com/~u/:x:/y",
+                ".",
+            ),
+            ("(https://e.com/a_(b))", "(", "https://e.com/a_(b)", ")"),
+            (
+                "wow!https://e.com/a_b *x*",
+                "wow!",
+                "https://e.com/a_b",
+                " *x*",
+            ),
+            ("https://example.com", "", "https://example.com", ""),
+        ] {
+            let html = render_like_bckt(&to_markdown(text, &[]));
+            let target = url.replace('(', "%28").replace(')', "%29");
+            assert_eq!(
+                html,
+                format!("<p>{before}<a href=\"{target}\">{url}</a>{after}</p>\n")
+            );
+        }
+        assert_eq!(
+            render_like_bckt(&to_markdown("https://e.com/?a=1&b=2", &[])),
+            "<p><a href=\"https://e.com/?a=1&amp;b=2\">https://e.com/?a=1&amp;b=2</a></p>\n"
+        );
+        assert_eq!(
+            render_like_bckt(&to_markdown("www.e.com/a_b", &[])),
+            "<p><a href=\"http://www.e.com/a_b\">www.e.com/a_b</a></p>\n"
+        );
+        assert_eq!(
+            to_markdown("https://example.com", &[]),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn a_url_shown_as_link_text_is_not_linked_twice() {
+        let text = "https://e.com/a_b";
+        let facets = [link_facet(0, text.len(), text)];
+        assert_eq!(
+            render_like_bckt(&to_markdown(text, &facets)),
+            "<p><a href=\"https://e.com/a_b\">https://e.com/a_b</a></p>\n"
+        );
     }
 }
