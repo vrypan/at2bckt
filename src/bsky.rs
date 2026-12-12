@@ -219,21 +219,21 @@ pub fn blob_url(pds: &str, did: &str, cid: &str) -> String {
 /// Minimal percent-decoding for the `%3A` that did:web uses for ports.
 fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
-    let mut out = String::with_capacity(value.len());
+    let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
     while idx < bytes.len() {
         if bytes[idx] == b'%'
-            && idx + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&value[idx + 1..idx + 3], 16)
+            && let Some(hex) = value.get(idx + 1..idx + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
         {
-            out.push(byte as char);
+            out.push(byte);
             idx += 3;
             continue;
         }
-        out.push(bytes[idx] as char);
+        out.push(bytes[idx]);
         idx += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn urlencode(value: &str) -> String {
@@ -539,5 +539,13 @@ mod tests {
             drop(done);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn percent_decode_handles_malformed_and_multibyte_input() {
+        assert_eq!(percent_decode("localhost%3A8080"), "localhost:8080");
+        assert_eq!(percent_decode("%aé"), "%aé");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+        assert_eq!(percent_decode("a%3"), "a%3");
     }
 }
