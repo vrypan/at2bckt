@@ -53,14 +53,7 @@ pub fn build(
         warnings
             .push("the post has an embed of an unsupported type, which was skipped".to_string());
     }
-    let mut body_text = to_markdown(&view.record.text, &view.record.facets);
-
-    // A post with a link card usually carries the same URL in its text, where
-    // Bluesky renders it as a truncated link. Rendering both leaves the same
-    // destination twice, so the text copy goes and the card stays.
-    if let Some(external) = external_of(view) {
-        body_text = strip_trailing_link(&body_text, &external.uri);
-    }
+    let body_text = to_markdown(&view.record.text, &view.record.facets);
 
     // Videos are not served by the AppView at all, so importing one means a
     // second hop: resolve the author's PDS and pull the original blob.
@@ -399,54 +392,60 @@ fn external_of(view: &PostView) -> Option<&ExternalView> {
 /// No media reaches the body: images, videos, and the poster frame are all
 /// carried by front matter keys so the theme decides how they are laid out.
 /// Only the post's own text and its link card end up here.
+///
+/// A post with a link card usually ends with the same URL, where Bluesky
+/// renders it as a truncated link. Rendering both leaves the same destination
+/// twice, so only the card's link is kept. When text leads into the link on
+/// its line, as in "→ example.com", the card's link takes that place;
+/// otherwise it follows the text as a paragraph of its own.
 fn assemble_body(text: &str, external: Option<&ExternalView>) -> String {
-    let mut body = String::new();
-    if !text.trim().is_empty() {
-        body.push_str(text.trim_end());
-        body.push('\n');
-    }
-
-    if let Some(external) = external {
-        let description = escape_with_urls(external.description.trim()).replace('\n', " ");
-        let title = if external.title.trim().is_empty() {
-            external.uri.clone()
-        } else {
-            external.title.clone()
+    let Some(external) = external else {
+        return match text.trim_end() {
+            "" => String::new(),
+            text => format!("{text}\n"),
         };
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        body.push_str(&format!("{}\n", link(title.trim(), &external.uri)));
-        if !description.is_empty() {
-            body.push_str(&format!("\n{description}\n"));
-        }
-    }
+    };
 
+    let title = match external.title.trim() {
+        "" => external.uri.as_str(),
+        title => title,
+    };
+    let card = link(title, &external.uri);
+
+    let mut body = match trailing_link_start(text, &external.uri) {
+        Some(start) if has_lead_in(&text[..start]) => format!("{}{card}\n", &text[..start]),
+        start => {
+            let text = match start {
+                Some(start) => text[..start].trim_end().trim_end_matches('\\'),
+                None => text,
+            };
+            match text.trim_end() {
+                "" => format!("{card}\n"),
+                text => format!("{text}\n\n{card}\n"),
+            }
+        }
+    };
+
+    let description = escape_with_urls(external.description.trim()).replace('\n', " ");
+    if !description.is_empty() {
+        body.push_str(&format!("\n{description}\n"));
+    }
     body
 }
 
-/// Removes a Markdown link to `uri` sitting at the very end of `text`, along
-/// with the whitespace and hard-break marker leading up to it.
-fn strip_trailing_link(text: &str, uri: &str) -> String {
-    let Some(target) = safe_url(uri) else {
-        return text.to_string();
-    };
-    let closing = format!("]({target})");
-    let trimmed = text.trim_end();
-    if !trimmed.ends_with(&closing) {
-        return text.to_string();
-    }
+/// True when the last line of `before` has text on it.
+fn has_lead_in(before: &str) -> bool {
+    before
+        .rsplit('\n')
+        .next()
+        .is_some_and(|line| !line.trim().is_empty())
+}
 
-    let display_end = trimmed.len() - closing.len();
-    let Some(open) = unescaped_bracket_before(trimmed, display_end) else {
-        return text.to_string();
-    };
-
-    trimmed[..open]
-        .trim_end()
-        .trim_end_matches('\\')
-        .trim_end()
-        .to_string()
+/// Finds where a Markdown link to `uri` starts, if `text` ends with one.
+fn trailing_link_start(text: &str, uri: &str) -> Option<usize> {
+    let closing = format!("]({})", safe_url(uri)?);
+    let display = text.trim_end().strip_suffix(&closing)?;
+    unescaped_bracket_before(text, display.len())
 }
 
 /// Finds the `[` that opens a link, skipping ones escaped as `\[`.
@@ -909,46 +908,71 @@ mod tests {
         );
     }
 
+    fn body_with_card(text: &str, uri: &str) -> String {
+        let external = ExternalView {
+            uri: uri.to_string(),
+            title: "Card".to_string(),
+            description: String::new(),
+            thumb: None,
+        };
+        assemble_body(text, Some(&external))
+    }
+
     #[test]
-    fn trailing_card_link_is_removed_from_text() {
-        let text = "read this\\\n[example.com/a-...](https://example.com/article)";
+    fn a_trailing_link_on_its_own_line_gives_way_to_the_card() {
+        let uri = "https://e.com/x";
+        let expected = "read this\n\n[Card](https://e.com/x)\n";
+        for text in [
+            "read this\\\n[e.com/...](https://e.com/x)",
+            "read this\n\n[e.com/...](https://e.com/x)",
+        ] {
+            assert_eq!(body_with_card(text, uri), expected);
+        }
         assert_eq!(
-            strip_trailing_link(text, "https://example.com/article"),
-            "read this"
+            body_with_card("[e.com](https://e.com/x)", uri),
+            "[Card](https://e.com/x)\n"
         );
     }
 
     #[test]
-    fn link_only_text_collapses_to_empty() {
-        let text = "[example.com](https://example.com/article)";
-        assert_eq!(strip_trailing_link(text, "https://example.com/article"), "");
-    }
+    fn a_trailing_link_with_a_lead_in_is_replaced_by_the_card_link() {
+        let uri = "https://e.com/x";
+        for (text, expected) in [
+            (
+                "intro\n\n→ [e.com](https://e.com/x)",
+                "intro\n\n→ [Card](https://e.com/x)\n",
+            ),
+            (
+                "intro\\\nsee [e.com](https://e.com/x) ",
+                "intro\\\nsee [Card](https://e.com/x)\n",
+            ),
+            (
+                r"a \[b\] [c](https://e.com/x)",
+                "a \\[b\\] [Card](https://e.com/x)\n",
+            ),
+        ] {
+            assert_eq!(body_with_card(text, uri), expected);
+        }
 
-    #[test]
-    fn a_different_url_is_left_alone() {
-        let text = "see [other](https://elsewhere.example)";
+        let wiki = "https://en.wikipedia.org/wiki/Foo_(bar)";
         assert_eq!(
-            strip_trailing_link(text, "https://example.com/article"),
-            text
+            body_with_card(&format!("read {}", link("wiki", wiki)), wiki),
+            "read [Card](https://en.wikipedia.org/wiki/Foo_%28bar%29)\n"
         );
     }
 
     #[test]
-    fn a_link_that_is_not_trailing_is_left_alone() {
-        let text = "see [x](https://example.com/article) and more";
-        assert_eq!(
-            strip_trailing_link(text, "https://example.com/article"),
-            text
-        );
-    }
-
-    #[test]
-    fn escaped_brackets_in_display_text_are_skipped() {
-        let text = r"a \[b\] [c](https://example.com/x)";
-        assert_eq!(
-            strip_trailing_link(text, "https://example.com/x"),
-            r"a \[b\]"
-        );
+    fn links_that_do_not_match_the_card_are_left_alone() {
+        let uri = "https://e.com/x";
+        for text in [
+            "see [other](https://elsewhere.example)",
+            "see [x](https://e.com/x) and more",
+        ] {
+            assert_eq!(
+                body_with_card(text, uri),
+                format!("{text}\n\n[Card](https://e.com/x)\n")
+            );
+        }
     }
 
     #[test]
@@ -1069,13 +1093,6 @@ mod tests {
             card_html("https://e.com", "T", "1. foo\n\n- bar"),
             "<p><a href=\"https://e.com\">T</a></p>\n<p>1. foo  - bar</p>\n"
         );
-    }
-
-    #[test]
-    fn trailing_card_link_is_removed_when_its_url_needs_encoding() {
-        let uri = "https://en.wikipedia.org/wiki/Foo_(bar)";
-        let text = format!("read {}", link("wiki", uri));
-        assert_eq!(strip_trailing_link(&text, uri), "read");
     }
 
     #[test]

@@ -207,8 +207,10 @@ Markdown. Converting between them is not a no-op:
   lands on your site as literal characters, not as markup.
 
 When a post has a link card and its text ends with a link to the same URL —
-the usual shape of a link post — the duplicate in the text is dropped and the
-card is kept.
+the usual shape of a link post — only one of the two links is kept. If text leads
+into the link on the same line, as in `→ example.com`, the card's title takes
+the link's place there. Otherwise the link in the text is dropped and the card
+follows as its own paragraph.
 
 ## Building on bckt
 
